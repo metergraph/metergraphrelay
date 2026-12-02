@@ -259,3 +259,31 @@ def test_a_long_wait_is_slept_in_steps_that_renew_progress(tmp_path):
     assert sum(sleeps) == 700.0 and max(sleeps) <= 60.0
     # A progress tick (lease renewal) after every step of the wait.
     assert [t for t in ticks if t <= len(sleeps)][: len(sleeps)] == list(range(1, len(sleeps) + 1))
+
+
+def test_generator_selectors_reach_both_the_checkpoint_key_and_the_request(tmp_path):
+    output = tmp_path / "rows.jsonl"
+    server = FakeLangfuse(rate_limit=False)
+    _pull(output, server, resume=True,
+          metadata=(pair for pair in [("feature", "triage")]),
+          observation_types=(t for t in ["GENERATION", "EMBEDDING"]))
+    assert server.untils and all("triage" in q for q in server.untils)
+    assert _ids(output) == EXPECTED
+
+
+def test_a_second_pull_of_the_same_output_is_refused_while_one_runs(tmp_path):
+    from metergraphrelay.providers import langfuse
+
+    output = tmp_path / "rows.jsonl"
+    holder = langfuse._ResumeCheckpoint(str(output), key="k")
+    holder.lock()
+    try:
+        server = FakeLangfuse(rate_limit=False)
+        with pytest.raises(LangfuseAPIError, match="another pull is writing"):
+            _pull(output, server, resume=True)
+        assert server.requests == 0 and not output.exists()
+    finally:
+        holder.unlock()
+    _pull(output, FakeLangfuse(rate_limit=False), resume=True)
+    assert _ids(output) == EXPECTED
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["rows.jsonl"]
