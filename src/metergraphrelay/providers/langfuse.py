@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import stat
 import email.utils
 import hashlib
 import json
 import math
 import os
+import random
 import re
 import sys
 import tempfile
@@ -15,6 +17,11 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
+
+try:
+    import fcntl
+except ImportError:  # Windows has no flock: overlapping resumes are not guarded there
+    fcntl = None  # type: ignore[assignment]
 
 from ..reliability import reliability_fields
 from .. import __version__
@@ -58,13 +65,18 @@ COST_BEARING_TYPES: tuple[str, ...] = (
 RESPONSE_FIELDS = "core,basic,time,io,usage,model,metadata,prompt,metrics,trace_context"
 
 # Rate limits and gateway errors are a matter of when, not if, on a large
-# pull. The policy matches the hosted importer's: honour Retry-After when
-# Langfuse sends one, else double from two seconds, never wait more than two
-# minutes at a time, and give up after six retries.
+# pull: Langfuse Cloud allows about 30 public API requests a minute. Honour
+# Retry-After when Langfuse sends one (never retrying sooner, and spreading
+# retries up to a tenth later so parallel relays do not return together),
+# else back off from two seconds with jitter, at most two minutes at a time.
+# Give up after six retries of one request, or once a pull has spent
+# MAX_TOTAL_RETRY_SECONDS waiting.
 RETRY_STATUSES = frozenset({429, 502, 503, 504})
 MAX_RETRIES = 6
 RETRY_BASE_SECONDS = 2.0
 MAX_RETRY_SECONDS = 120.0
+RETRY_AFTER_JITTER = 0.1
+MAX_TOTAL_RETRY_SECONDS = 900.0
 REQUEST_TIMEOUT_SECONDS = 10
 
 
@@ -231,13 +243,38 @@ def _retry_after_seconds(value: str | None, now: Callable[[], float]) -> float |
 
 
 def retry_delay(
-    retry_after: str | None, attempt: int, *, now: Callable[[], float] = time.time
+    retry_after: str | None,
+    attempt: int,
+    *,
+    now: Callable[[], float] = time.time,
+    rand: Callable[[], float] | None = None,
 ) -> float:
-    """Seconds to wait before retry ``attempt`` (0-based): Retry-After, else doubling."""
+    """Seconds to wait before retry ``attempt`` (0-based).
+
+    With Retry-After: at least what Langfuse asked, up to a tenth more. Without:
+    exponential from ``RETRY_BASE_SECONDS``, capped at ``MAX_RETRY_SECONDS``,
+    with equal jitter (between half and all of the step).
+    """
+    rand = rand or random.random
     seconds = _retry_after_seconds(retry_after, now)
-    if seconds is None:
-        seconds = RETRY_BASE_SECONDS * (2 ** attempt)
-    return min(seconds, MAX_RETRY_SECONDS)
+    if seconds is not None:
+        return seconds * (1 + RETRY_AFTER_JITTER * rand())
+    step = min(RETRY_BASE_SECONDS * (2 ** attempt), MAX_RETRY_SECONDS)
+    return step / 2 + step / 2 * rand()
+
+
+class RetryBudget:
+    """The wait one pull may spend on retries, shared by every request it makes."""
+
+    def __init__(self, total_seconds: float = MAX_TOTAL_RETRY_SECONDS) -> None:
+        self.total_seconds = total_seconds
+        self.spent = 0.0
+
+    def allows(self, seconds: float) -> bool:
+        return self.spent + seconds <= self.total_seconds
+
+    def spend(self, seconds: float) -> None:
+        self.spent += seconds
 
 
 def fetch_json(
@@ -248,13 +285,17 @@ def fetch_json(
     secret_key: str,
     params: dict[str, str] | None = None,
     sleep: Callable[[float], object] | None = time.sleep,
+    budget: RetryBudget | None = None,
 ) -> Any:
     """GET one Langfuse public API path and parse its JSON body.
 
     A rate limit or gateway error (``RETRY_STATUSES``) is retried up to
-    ``MAX_RETRIES`` times after ``retry_delay``; ``sleep=None`` disables the
-    retry. Any other HTTP error fails at once.
+    ``MAX_RETRIES`` times after ``retry_delay``, while ``budget`` (a fresh one
+    per request if none is given) has the wait left; ``sleep=None`` disables
+    the retry. Any other HTTP error fails at once.
     """
+    if budget is None:
+        budget = RetryBudget()
     query = urllib.parse.urlencode(params or {})
     url = f"{base_url.rstrip('/')}{path}"
     if query:
@@ -279,16 +320,26 @@ def fetch_json(
                 retry_after = headers.get("Retry-After") if headers is not None else None
                 delay = retry_delay(retry_after, attempt)
                 exc.close()
+                if not budget.allows(delay):
+                    raise LangfuseAPIError(
+                        f"Langfuse API request failed: HTTP {exc.code} {exc.reason}; "
+                        f"gave up after waiting {budget.spent:.0f} s on rate limits "
+                        f"(the next wait, {delay:.0f} s, would pass the "
+                        f"{budget.total_seconds:.0f} s limit)"
+                    ) from exc
                 print(
                     f"Langfuse answered HTTP {exc.code}; retry {attempt + 1} of "
                     f"{MAX_RETRIES} in {delay:.0f} s",
                     file=sys.stderr,
                 )
                 sleep(delay)
+                budget.spend(delay)
                 attempt += 1
                 continue
             raise LangfuseAPIError(
                 f"Langfuse API request failed: HTTP {exc.code} {exc.reason}"
+                + ("" if exc.code not in RETRY_STATUSES or sleep is None
+                   else f" after {MAX_RETRIES} retries")
             ) from exc
         except urllib.error.URLError as exc:
             raise LangfuseAPIError(f"Langfuse API request failed: {exc.reason}") from exc
@@ -307,11 +358,12 @@ def fetch_observations_page(
     secret_key: str,
     params: dict[str, str],
     sleep: Callable[[float], object] | None = time.sleep,
+    budget: RetryBudget | None = None,
 ) -> dict[str, Any]:
     """One page of observations, retried like ``fetch_json``."""
     payload = fetch_json(
         base_url, OBSERVATIONS_PATH, public_key=public_key, secret_key=secret_key,
-        params=params, sleep=sleep,
+        params=params, sleep=sleep, budget=budget,
     )
     data = payload.get("data") if isinstance(payload, dict) else None
     meta = payload.get("meta") if isinstance(payload, dict) else None
@@ -1076,6 +1128,181 @@ def default_import_scope(base_url: str, public_key: str) -> str:
     return f"pull:{digest[:32]}"
 
 
+RESUME_VERSION = 1
+_UNTIL_PLACEHOLDER = "<until>"
+# A long wait is slept in steps, renewing a sync lease (15 min, renewed every
+# 5) after each.
+WAIT_STEP_SECONDS = 60.0
+
+
+def _resume_key(base_url: str, public_key: str, base_params: dict[str, str], *, count: int,
+                include_content: bool, route: str | None, scope: str) -> str:
+    """A digest of everything that decides which rows a pull writes.
+
+    A checkpoint is only resumed by the same query: same project, selectors,
+    window, count, content choice, route and import scope. The key itself
+    never reaches the file, only this digest.
+    """
+    material = json.dumps({
+        "host": base_url.strip().rstrip("/").lower(), "public_key": public_key.strip(),
+        "params": base_params, "count": count, "include_content": include_content,
+        "route": route, "scope": scope,
+    }, sort_keys=True)
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _open_private(path: str, *, append: bool):
+    """Open ``path`` for writing as the owner only (0600), never through a symlink.
+
+    The rows can hold prompt and response text, so they get the private mode
+    the old ``mkstemp`` temp file had.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    flags |= os.O_APPEND if append else os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):
+        pass
+    return os.fdopen(fd, "a" if append else "w")
+
+
+def _own_regular_file(path: str) -> bool:
+    """True for a regular file (not a symlink) this user owns."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    getuid = getattr(os, "getuid", None)
+    return getuid is None or info.st_uid == getuid()
+
+
+class _ResumeCheckpoint:
+    """``<output>.partial`` (rows of completed pages) and ``<output>.resume.json``."""
+
+    def __init__(self, output_path: str, *, key: str) -> None:
+        self.partial_path = f"{output_path}.partial"
+        self.path = f"{output_path}.resume.json"
+        self.lock_path = f"{output_path}.lock"
+        self.key = key
+        self.until: str | None = None
+        self._lock_fd: int | None = None
+
+    def lock(self) -> None:
+        """Take this output's exclusive lock, or fail at once if another pull holds it."""
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise LangfuseAPIError(
+                f"another pull is writing {self.partial_path}; wait for it to finish"
+            ) from exc
+        self._lock_fd = fd
+
+    def unlock(self) -> None:
+        if self._lock_fd is None:
+            return
+        # Removed while still held: nobody waits on it (a competing pull fails
+        # at once), so a later pull simply creates a new one.
+        try:
+            os.remove(self.lock_path)
+        except OSError:
+            pass
+        os.close(self._lock_fd)
+        self._lock_fd = None
+
+    def _read(self) -> dict | None:
+        if not (_own_regular_file(self.path) and _own_regular_file(self.partial_path)):
+            return None
+        try:
+            with open(self.path) as handle:
+                saved = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        return saved if isinstance(saved, dict) else None
+
+    def saved_until(self) -> str | None:
+        """The ``until`` a checkpoint for this same query started with, if any."""
+        saved = self._read()
+        if saved is None or saved.get("version") != RESUME_VERSION or saved.get("key") != self.key:
+            return None
+        until = saved.get("until")
+        return until if isinstance(until, str) else None
+
+    def load(self, until: str) -> dict | None:
+        """The saved state for this query and ``until``, or None (stale files are removed)."""
+        self.until = until
+        if not os.path.lexists(self.path):
+            self._remove(self.partial_path)
+            return None
+        saved = self._read()
+        valid = (
+            isinstance(saved, dict) and saved.get("version") == RESUME_VERSION
+            and saved.get("key") == self.key and saved.get("until") == until
+            and isinstance(saved.get("cursor"), str)
+            and all(isinstance(saved.get(k), int) for k in ("imported", "skipped", "pages", "items"))
+            and isinstance(saved.get("used_cursors"), list)
+            and os.path.exists(self.partial_path)
+        )
+        if not valid:
+            print(
+                f"Warning: ignoring {self.path}: it belongs to a different query or is "
+                "unreadable; starting the pull over.",
+                file=sys.stderr,
+            )
+            self.clear()
+            return None
+        self._truncate_to(saved["imported"])
+        return saved
+
+    def _truncate_to(self, rows: int) -> None:
+        # Rows written after the last saved page (a crash mid-page) are dropped:
+        # that page is fetched again.
+        fd = os.open(self.partial_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r+") as handle:
+            for _ in range(rows):
+                if not handle.readline():
+                    break
+            handle.truncate(handle.tell())
+
+    def save(self, **state: Any) -> None:
+        directory = os.path.dirname(self.path) or "."
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(self.path)}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                json.dump({"version": RESUME_VERSION, "key": self.key, "until": self.until, **state}, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            _cleanup_temp_file(tmp)
+            raise
+
+    def clear(self) -> None:
+        self._remove(self.path)
+        self._remove(self.partial_path)
+
+    @staticmethod
+    def _remove(path: str) -> None:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def clear_resume_checkpoint(output_path: str) -> None:
+    """Remove a pull's checkpoint files, for a pull that starts over (``--no-resume``)."""
+    for path in (f"{output_path}.resume.json", f"{output_path}.partial"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def _cleanup_temp_file(tmp_path: str) -> None:
     try:
         os.remove(tmp_path)
@@ -1090,7 +1317,7 @@ def pull_langfuse(
     secret_key: str,
     count: int,
     since: str | None,
-    until: str,
+    until: str | None,
     trace_names: list[str],
     tags: list[str],
     environment: str | None,
@@ -1105,7 +1332,19 @@ def pull_langfuse(
     include_content: bool = False,
     sleep: Callable[[float], object] = time.sleep,
     source_scope: str | None = None,
+    resume: bool = False,
 ) -> tuple[int, int]:
+    """Pull observations into ``output_path`` (JSONL), replacing it on success.
+
+    With ``resume``, each completed page is kept in ``<output>.partial`` and
+    the next page's cursor in ``<output>.resume.json``; a later call with the
+    same query continues from there instead of starting over (a rate limit
+    that outlasts the retries, a network failure). Both files go once the
+    pull completes.
+
+    ``until`` None means now, or, when resuming a checkpoint made for this
+    same query, the ``until`` that checkpoint started with.
+    """
     if import_context is None:
         # Every pulled row carries an import identity, not only sync's: without
         # one, pushing an overlapping pull again stores each observation twice.
@@ -1113,122 +1352,189 @@ def pull_langfuse(
             source="langfuse",
             source_scope=source_scope or default_import_scope(base_url, public_key),
         )
-    base_params = build_base_params(
-        until=until,
-        since=since,
-        trace_names=trace_names,
-        tags=tags,
-        environment=environment,
-        observation_types=observation_types,
-        user_id=user_id,
-        session_id=session_id,
-        metadata=list(metadata),
-    )
-    imported = 0
-    skipped = 0
-    cursor: str | None = None
-    used_cursors: set[str] = set()
-    page_count = 0
-    item_count = 0
+    # Iterables are read once: the checkpoint key and the request must see the
+    # same selectors, and a generator would be empty the second time.
+    metadata = list(metadata)
+    observation_types = tuple(observation_types)
 
-    def wait(seconds: float) -> None:
-        # A rate-limit wait is progress as far as a sync lease is concerned:
-        # renew after each one, so a long Retry-After cannot expire it.
-        sleep(seconds)
-        if on_progress is not None:
-            on_progress()
+    def params_until(value: str) -> dict[str, str]:
+        return build_base_params(
+            until=value,
+            since=since,
+            trace_names=trace_names,
+            tags=tags,
+            environment=environment,
+            observation_types=observation_types,
+            user_id=user_id,
+            session_id=session_id,
+            metadata=list(metadata),
+        )
 
-    output_dir = os.path.dirname(output_path) or "."
-    fd, tmp_path = tempfile.mkstemp(
-        dir=output_dir, prefix=f".{os.path.basename(output_path)}.", suffix=".tmp"
-    )
+    checkpoint: _ResumeCheckpoint | None = None
+    if resume:
+        # The query without its end: a checkpoint is for this query whatever
+        # --until it started with, and the end is compared on its own.
+        checkpoint = _ResumeCheckpoint(
+            output_path,
+            key=_resume_key(base_url, public_key, params_until(_UNTIL_PLACEHOLDER), count=count,
+                            include_content=include_content, route=route,
+                            scope=import_context.source_scope),
+        )
+    if checkpoint is not None:
+        # Held through publication and cleanup: two pulls resuming the same
+        # output would otherwise append to one partial file.
+        checkpoint.lock()
     try:
-        with os.fdopen(fd, "w") as f:
-            while imported < count:
-                page_count += 1
-                if page_count > MAX_PAGES_PER_PULL:
-                    raise LangfuseAPIError(
-                        f"Langfuse pull exceeded the maximum of {MAX_PAGES_PER_PULL} pages"
-                    )
-                page_params = dict(base_params)
-                page_params["limit"] = str(min(PAGE_LIMIT, count - imported))
-                if cursor:
-                    if cursor in used_cursors:
-                        raise LangfuseAPIError(
-                            "Langfuse API returned a repeated pagination cursor "
-                            "(non-advancing pagination), aborting to avoid an "
-                            f"infinite loop: {cursor!r}"
-                        )
-                    used_cursors.add(cursor)
-                    page_params["cursor"] = cursor
-                payload = fetch_observations_page(
-                    base_url,
-                    public_key=public_key,
-                    secret_key=secret_key,
-                    params=page_params,
-                    sleep=wait,
-                )
+        if until is None:
+            until = (checkpoint.saved_until() if checkpoint is not None else None) or (
+                datetime.now(timezone.utc).isoformat()
+            )
+        base_params = params_until(until)
+        budget = RetryBudget()
+        imported = 0
+        skipped = 0
+        cursor: str | None = None
+        used_cursors: set[str] = set()
+        page_count = 0
+        item_count = 0
+
+        def wait(seconds: float) -> None:
+            # A rate-limit wait is progress as far as a sync lease is concerned:
+            # sleep in steps and renew after each, so even a long Retry-After
+            # never outlasts the lease.
+            remaining = seconds
+            while remaining > 0:
+                step = min(remaining, WAIT_STEP_SECONDS)
+                sleep(step)
+                remaining -= step
                 if on_progress is not None:
-                    on_progress()  # a page fetch is progress too
-                observations = payload["data"]
-                if not observations:
-                    break
-                item_count += len(observations)
-                if item_count > MAX_ITEMS_PER_PULL:
-                    raise LangfuseAPIError(
-                        f"Langfuse pull exceeded the maximum of {MAX_ITEMS_PER_PULL} items"
-                    )
-                for observation in observations:
-                    if imported >= count:
-                        break
-                    if isinstance(observation, dict) and not is_importable_observation(
-                        observation
-                    ):
-                        # A span with no model and no cost: structure, not a call.
-                        continue
-                    try:
-                        row = normalize_observation(
-                            observation,
-                            route_override=route,
-                            import_context=import_context,
+                    on_progress()
+
+        if checkpoint is not None:
+            saved = checkpoint.load(until)
+            if saved is not None:
+                cursor = saved["cursor"]
+                imported, skipped = saved["imported"], saved["skipped"]
+                page_count, item_count = saved["pages"], saved["items"]
+                used_cursors = set(saved["used_cursors"])
+                print(
+                    f"Resuming the Langfuse pull after page {page_count} "
+                    f"({imported} observation(s) already written).",
+                    file=sys.stderr,
+                )
+            tmp_path = checkpoint.partial_path
+            f = _open_private(tmp_path, append=saved is not None)
+        else:
+            output_dir = os.path.dirname(output_path) or "."
+            fd, tmp_path = tempfile.mkstemp(
+                dir=output_dir, prefix=f".{os.path.basename(output_path)}.", suffix=".tmp"
+            )
+            f = os.fdopen(fd, "w")
+        completed = False
+        try:
+            with f:
+                while imported < count:
+                    page_count += 1
+                    if page_count > MAX_PAGES_PER_PULL:
+                        raise LangfuseAPIError(
+                            f"Langfuse pull exceeded the maximum of {MAX_PAGES_PER_PULL} pages"
                         )
-                        if not include_content:
-                            strip_content(row)
-                        line = json.dumps(row)
-                    except (KeyError, TypeError, AttributeError) as exc:
-                        skipped += 1
+                    page_params = dict(base_params)
+                    page_params["limit"] = str(min(PAGE_LIMIT, count - imported))
+                    if cursor:
+                        if cursor in used_cursors:
+                            raise LangfuseAPIError(
+                                "Langfuse API returned a repeated pagination cursor "
+                                "(non-advancing pagination), aborting to avoid an "
+                                f"infinite loop: {cursor!r}"
+                            )
+                        used_cursors.add(cursor)
+                        page_params["cursor"] = cursor
+                    payload = fetch_observations_page(
+                        base_url,
+                        public_key=public_key,
+                        secret_key=secret_key,
+                        params=page_params,
+                        sleep=wait,
+                        budget=budget,
+                    )
+                    if on_progress is not None:
+                        on_progress()  # a page fetch is progress too
+                    observations = payload["data"]
+                    if not observations:
+                        break
+                    item_count += len(observations)
+                    if item_count > MAX_ITEMS_PER_PULL:
+                        raise LangfuseAPIError(
+                            f"Langfuse pull exceeded the maximum of {MAX_ITEMS_PER_PULL} items"
+                        )
+                    for observation in observations:
+                        if imported >= count:
+                            break
+                        if isinstance(observation, dict) and not is_importable_observation(
+                            observation
+                        ):
+                            # A span with no model and no cost: structure, not a call.
+                            continue
+                        try:
+                            row = normalize_observation(
+                                observation,
+                                route_override=route,
+                                import_context=import_context,
+                            )
+                            if not include_content:
+                                strip_content(row)
+                            line = json.dumps(row)
+                        except (KeyError, TypeError, AttributeError) as exc:
+                            skipped += 1
+                            if on_progress is not None:
+                                on_progress()
+                            obs_id = (
+                                observation.get("id", "<unknown>")
+                                if isinstance(observation, dict)
+                                else "<unknown>"
+                            )
+                            print(
+                                f"Warning: skipping malformed observation {obs_id}: {exc}",
+                                file=sys.stderr,
+                            )
+                            continue
+                        f.write(line + "\n")
+                        imported += 1
                         if on_progress is not None:
                             on_progress()
-                        obs_id = (
-                            observation.get("id", "<unknown>")
-                            if isinstance(observation, dict)
-                            else "<unknown>"
+                    raw_cursor = payload.get("meta", {}).get("cursor")
+                    if raw_cursor is not None and not (
+                        isinstance(raw_cursor, str) and raw_cursor
+                    ):
+                        raise LangfuseAPIError(
+                            "Langfuse API returned a malformed pagination cursor: "
+                            f"{raw_cursor!r}"
                         )
-                        print(
-                            f"Warning: skipping malformed observation {obs_id}: {exc}",
-                            file=sys.stderr,
+                    cursor = raw_cursor
+                    if checkpoint is not None and cursor and imported < count:
+                        # The page is on disk before its successor's cursor is saved,
+                        # so a resume never skips or repeats a row.
+                        f.flush()
+                        os.fsync(f.fileno())
+                        checkpoint.save(
+                            cursor=cursor, imported=imported, skipped=skipped,
+                            pages=page_count, items=item_count, used_cursors=sorted(used_cursors),
                         )
-                        continue
-                    f.write(line + "\n")
-                    imported += 1
-                    if on_progress is not None:
-                        on_progress()
-                raw_cursor = payload.get("meta", {}).get("cursor")
-                if raw_cursor is not None and not (
-                    isinstance(raw_cursor, str) and raw_cursor
-                ):
-                    raise LangfuseAPIError(
-                        "Langfuse API returned a malformed pagination cursor: "
-                        f"{raw_cursor!r}"
-                    )
-                cursor = raw_cursor
-                if not cursor:
-                    break
-        os.replace(tmp_path, output_path)
+                    if not cursor:
+                        break
+            os.replace(tmp_path, output_path)
+            completed = True
+        finally:
+            if checkpoint is None:
+                # On success, tmp_path has already been moved to output_path by
+                # os.replace above, so this is a harmless no-op (_cleanup_temp_file
+                # silently ignores a missing path); on any failure, this removes the
+                # still-present temp file before the exception propagates.
+                _cleanup_temp_file(tmp_path)
+            elif completed:
+                checkpoint.clear()
+        return imported, skipped
     finally:
-        # On success, tmp_path has already been moved to output_path by
-        # os.replace above, so this is a harmless no-op (_cleanup_temp_file
-        # silently ignores a missing path); on any failure, this removes the
-        # still-present temp file before the exception propagates.
-        _cleanup_temp_file(tmp_path)
-    return imported, skipped
+        if checkpoint is not None:
+            checkpoint.unlock()

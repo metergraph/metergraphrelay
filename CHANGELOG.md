@@ -16,6 +16,14 @@ Langfuse import:
   mass disappearance. `--deletion-check {auto,now,off}` controls it (`auto`:
   a pass every 6 hours). Needs a metergraph server with the
   `/v1/import-sync/deletions` routes; an older server prints a warning.
+- **Rate limits.** Retries now add jitter (equal jitter on the backoff, up to
+  a tenth over `Retry-After`), honour a long `Retry-After` in full instead of
+  cutting it to two minutes, and stop once a pull has waited 15 minutes in
+  total, saying so.
+- **`pull langfuse` resumes.** Completed pages are kept in `OUTPUT.partial`
+  and the next cursor in `OUTPUT.resume.json`; rerunning the same command
+  continues after the last completed page with no lost or repeated rows.
+  `--no-resume` starts over.
 
 ## 0.8.0
 

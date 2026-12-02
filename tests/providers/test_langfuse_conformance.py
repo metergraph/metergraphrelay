@@ -18,7 +18,9 @@ import pytest
 from metergraphrelay.providers.langfuse import (
     COST_BEARING_TYPES,
     MAX_RETRIES,
+    MAX_RETRY_SECONDS,
     LangfuseAPIError,
+    RetryBudget,
     build_base_params,
     default_import_scope,
     fetch_observations_page,
@@ -412,14 +414,15 @@ def test_rate_limit_is_retried_after_retry_after():
     with patch(
         "urllib.request.urlopen",
         side_effect=[_http_error(429, "7"), _http_error(503), _page()],
-    ) as urlopen:
+    ) as urlopen, patch("metergraphrelay.providers.langfuse.random.random", return_value=0.5):
         payload = fetch_observations_page(
             "https://cloud.langfuse.com", public_key="pk", secret_key="sk", params={},
             sleep=waits.append,
         )
     assert payload == {"data": [], "meta": {}}
     assert urlopen.call_count == 3
-    assert waits == [7.0, 4.0]  # Retry-After, then doubling from 2 s at attempt 1
+    # Retry-After plus up to a tenth, then a jittered step of 4 s at attempt 1.
+    assert waits == [pytest.approx(7.35), 3.0]
 
 
 def test_rate_limit_gives_up_after_max_retries():
@@ -449,11 +452,50 @@ def test_other_errors_and_disabled_retry_fail_at_once():
     assert waits == []
 
 
-def test_retry_delay_reads_http_dates_and_caps_the_wait():
-    assert retry_delay("Thu, 01 Jan 2026 00:00:30 GMT", 0, now=lambda: 1767225600.0) == 30.0
-    assert retry_delay("9999", 0) == 120.0
-    assert retry_delay(None, 3) == 16.0
-    assert retry_delay("garbage", 0) == 2.0
+def test_retry_delay_reads_http_dates_and_never_retries_before_retry_after():
+    low, high = (lambda: 0.0), (lambda: 1.0)
+    assert retry_delay("Thu, 01 Jan 2026 00:00:30 GMT", 0, now=lambda: 1767225600.0, rand=low) == 30.0
+    assert retry_delay("30", 0, rand=high) == pytest.approx(33.0)
+    # A long Retry-After is honoured, not cut short; the pull's budget decides.
+    assert retry_delay("9999", 0, rand=low) == 9999.0
+
+
+def test_retry_delay_backs_off_with_equal_jitter_and_caps_each_step():
+    low, high = (lambda: 0.0), (lambda: 1.0)
+    assert retry_delay(None, 3, rand=low) == 8.0 and retry_delay(None, 3, rand=high) == 16.0
+    assert retry_delay("garbage", 0, rand=low) == 1.0
+    assert retry_delay(None, 20, rand=high) == MAX_RETRY_SECONDS
+    assert retry_delay(None, 20, rand=low) == MAX_RETRY_SECONDS / 2
+
+
+def test_a_wait_past_the_budget_gives_up_with_what_was_spent():
+    waits: list[float] = []
+    budget = RetryBudget(total_seconds=10)
+    with patch("urllib.request.urlopen", side_effect=[_http_error(429, "6"), _http_error(429, "6")]), patch(
+        "metergraphrelay.providers.langfuse.random.random", return_value=0.0
+    ):
+        with pytest.raises(LangfuseAPIError, match=r"gave up after waiting 6 s on rate limits"):
+            fetch_observations_page("https://x", public_key="pk", secret_key="sk", params={},
+                                    sleep=waits.append, budget=budget)
+    assert waits == [6.0] and budget.spent == 6.0
+
+
+def test_one_budget_spans_every_page_of_a_pull(tmp_path):
+    seen: list[RetryBudget] = []
+
+    def fetch(base_url, *, public_key, secret_key, params, sleep, budget):
+        seen.append(budget)
+        if "cursor" not in params:
+            return {"data": [OBSERVATIONS["data"][0]], "meta": {"cursor": "c2"}}
+        return {"data": [], "meta": {"cursor": None}}
+
+    with patch("metergraphrelay.providers.langfuse.fetch_observations_page", side_effect=fetch):
+        pull_langfuse(
+            base_url="https://cloud.langfuse.com", public_key="pk", secret_key="sk", count=1000,
+            since=None, until="2026-01-02T00:00:00Z", trace_names=[], tags=[], environment=None,
+            route=None, output_path=str(tmp_path / "o.jsonl"),
+        )
+    assert len(seen) == 2 and seen[0] is seen[1]
 
 
 def test_pull_renews_progress_after_a_rate_limit_wait(tmp_path):

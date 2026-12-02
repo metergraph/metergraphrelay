@@ -222,7 +222,7 @@ def test_fetch_json_retries_the_projects_path_on_429():
     waits = []
     with patch.object(langfuse.urllib.request, "urlopen", side_effect=[limited, ok]), patch.object(
         langfuse, "read_bounded", return_value=b'{"data": []}'
-    ):
+    ), patch.object(langfuse.random, "random", return_value=0.0):
         assert langfuse.fetch_json(BASE, "/api/public/projects", public_key="pk", secret_key="sk",
                                    sleep=waits.append) == {"data": []}
     assert waits == [1.0]

@@ -22,7 +22,12 @@ from .providers.braintrust import (
     BraintrustAPIError,
     pull_braintrust,
 )
-from .providers.langfuse import DEFAULT_LANGFUSE_HOST, LangfuseAPIError, pull_langfuse
+from .providers.langfuse import (
+    DEFAULT_LANGFUSE_HOST,
+    LangfuseAPIError,
+    clear_resume_checkpoint,
+    pull_langfuse,
+)
 from .providers.langsmith import DEFAULT_LANGSMITH_URL, LangSmithAPIError, pull_langsmith
 from .providers.phoenix import DEFAULT_PHOENIX_URL, PhoenixAPIError, pull_phoenix
 from .providers.openai import pull_openai
@@ -72,7 +77,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Requires Langfuse Cloud or self-hosted v4+ (the v2 Observations "
             "API). With no selector, --since or --until, imports the latest "
             "--count observations overall. Rate limits (HTTP 429) and gateway "
-            "errors are retried after Langfuse's Retry-After. Input and output "
+            "errors are retried after Langfuse's Retry-After, or with jittered "
+            "backoff, for up to 15 minutes of waiting per pull; a failed pull "
+            "resumes from its last completed page when run again. Input and output "
             "content stays in Langfuse by default; pass --include-content to "
             "copy it into the output file."
         ),
@@ -150,6 +157,17 @@ def build_parser() -> argparse.ArgumentParser:
             "sync langfuse so a pull and a sync of the same project never store "
             "an observation twice. (default: derived from the host and public "
             "key, the same on every pull of a project)"
+        ),
+    )
+    pull_langfuse_parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help=(
+            "Start over and keep no checkpoint. By default each completed page is "
+            "kept in OUTPUT.partial and the next page's cursor in OUTPUT.resume.json, "
+            "so after a failure (a rate limit that outlasts the retries, a network "
+            "error) the same command resumes where it stopped. Both files are removed "
+            "once the pull completes."
         ),
     )
     pull_content = pull_langfuse_parser.add_mutually_exclusive_group()
@@ -1065,7 +1083,12 @@ def _run_pull_langfuse(args: argparse.Namespace) -> int:
     base_url = (
         args.base_url or os.environ.get("LANGFUSE_BASE_URL") or DEFAULT_LANGFUSE_HOST
     )
-    until = args.until or datetime.now(timezone.utc).isoformat()
+    resume = not args.no_resume
+    if not resume:
+        # Starting over: an abandoned checkpoint must not be resumed later.
+        clear_resume_checkpoint(args.output)
+    # None: now, or the end a matching checkpoint started with.
+    until = args.until
     try:
         metadata = _langfuse_metadata_selectors(args.metadata)
     except ConfigError as exc:
@@ -1088,9 +1111,16 @@ def _run_pull_langfuse(args: argparse.Namespace) -> int:
             metadata=metadata,
             include_content=args.include_content,
             source_scope=(args.source_scope or "").strip() or None,
+            resume=resume,
         )
     except (LangfuseAPIError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        if resume and os.path.exists(f"{args.output}.resume.json"):
+            print(
+                "The pages pulled so far are kept: run the same command again to "
+                "resume after the last completed page, or pass --no-resume to start over.",
+                file=sys.stderr,
+            )
         return 1
     print(f"Imported {imported} observation(s), skipped {skipped}, to {args.output}")
     return 0
