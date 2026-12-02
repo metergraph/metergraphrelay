@@ -269,6 +269,25 @@ def test_pull_with_exclude_content_strips_input_and_output(tmp_path):
             assert field not in normalized
 
 
+def test_pull_leaves_content_out_by_default(tmp_path):
+    output = tmp_path / "rows.jsonl"
+    with patch(
+        "metergraphrelay.providers.langfuse.fetch_observations_page",
+        return_value={"data": OBSERVATIONS["data"], "meta": {"cursor": None}},
+    ):
+        imported, _ = pull_langfuse(
+            base_url="https://cloud.langfuse.com", public_key="pk", secret_key="sk",
+            count=1000, since=None, until="2026-01-02T00:00:00Z", trace_names=[],
+            tags=[], environment=None, route=None, output_path=str(output),
+        )
+    assert imported > 0
+    for line in output.read_text().splitlines():
+        normalized = json.loads(line)
+        assert normalized["content_opted_in"] is False
+        for field in ("request_json", "request_text", "response_text", "tool_calls"):
+            assert field not in normalized
+
+
 def _pull_rows(tmp_path, name, data, **overrides):
     output = tmp_path / f"{name}.jsonl"
     kwargs = dict(

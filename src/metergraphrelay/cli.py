@@ -72,8 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
             "API). With no selector, --since or --until, imports the latest "
             "--count observations overall. Rate limits (HTTP 429) and gateway "
             "errors are retried after Langfuse's Retry-After. Input and output "
-            "content is copied into the output file by default; pass "
-            "--exclude-content to leave it in Langfuse."
+            "content stays in Langfuse by default; pass --include-content to "
+            "copy it into the output file."
         ),
         help=(
             "Pull LLM call records (generations, embeddings and other "
@@ -156,8 +156,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-content",
         dest="include_content",
         action="store_true",
-        default=True,
-        help="Copy observation input and output into the output file. (default)",
+        default=False,
+        help="Copy observation input and output into the output file.",
     )
     pull_content.add_argument(
         "--exclude-content",
@@ -166,7 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Leave observation input and output in Langfuse: the rows carry "
             "usage, cost, timing and attribution only, marked content_opted_in "
-            "false."
+            "false. (default)"
         ),
     )
     pull_langfuse_parser.add_argument(
@@ -1205,6 +1205,8 @@ def _run_sync_langfuse(args: argparse.Namespace) -> int:
             user_id=args.user_id,
             session_id=args.session_id,
             metadata=metadata,
+            # The sync's own choice: pull_langfuse leaves content out by default.
+            include_content=args.include_content,
         )
 
     return _run_sync_pull(
