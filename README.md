@@ -658,6 +658,41 @@ goes. A failure names the phase it happened in (pull, push or complete)
 and, when rows had already reached the server, says they will be re-sent
 and deduplicated.
 
+**Deletions (Langfuse).** A trace deleted in Langfuse, often for a privacy
+request, should not live on in metergraph. After each successful run,
+`sync langfuse` runs a deletion check. Langfuse has no deletion feed, so
+the check asks whether the calls it imported still exist:
+
+1. metergraph hands out the next slice (up to 400) of this scope's
+   imported calls from the last 30 days, oldest first, keeping the cursor
+   on the server.
+2. The relay asks Langfuse's v2 Observations API which of those
+   observation ids it still has, 50 per request.
+3. metergraph deletes the calls whose observation is gone.
+
+A full pass is a cycle; a new one starts six hours after the last finished,
+and a run checks at most three slices, so a large scope's cycle continues
+over later runs. Calls older than 30 days are left alone: Langfuse's own
+retention removes them on purpose. Nothing is deleted (the check is "held"
+and says why on stderr) when the key now reads a different Langfuse
+project than the scope's first check, when more than half of a slice of 20
+or more calls is missing at once, when more than half of the cycle so far
+is missing, or when deleting would remove over half of the scope's calls
+within a day. Those look like a wrong key or an outage rather than deleted
+traces.
+
+`--deletion-check now` starts a cycle on this run, for example right after
+a privacy deletion (at most once an hour; Langfuse itself takes a few
+minutes to remove a deleted trace). `--deletion-check off` skips it. A
+deletion-check failure exits nonzero; the failed slice deletes nothing, and
+the message says what earlier slices of the run checked and deleted. Before
+calling an observation missing, the relay follows Langfuse's continuation
+cursor to the end, since a page can hold fewer rows than asked. A metergraph
+server without the deletion routes (the OSS server, or a hosted one from
+before them) prints a warning and exits 0, or exits nonzero with
+`--deletion-check now`. Calls from `pull` + `push` are not covered: they
+have no sync scope to walk.
+
 **Cron example** — hourly, one line per source:
 
     0 * * * * metergraphrelay sync langfuse   --source-scope support-bot-prod --initial-since 2026-08-01T00:00:00+00:00 --tag prod

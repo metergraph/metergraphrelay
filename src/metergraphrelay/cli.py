@@ -13,7 +13,8 @@ from openai import OpenAI
 
 from .config import ConfigError, require_credentials
 from .demo import run_demo
-from .metergraph_sync import MeterGraphSyncClient, MeterGraphSyncError
+from .langfuse_deletions import DeletionCheckError, run_deletion_check
+from .metergraph_sync import DeletionCheckUnsupported, MeterGraphSyncClient, MeterGraphSyncError
 from .portkey_sync import _make_content_blind, run_portkey_sync
 from .provider_sync import UNBOUNDED_COUNT, run_pull_sync
 from .providers.braintrust import (
@@ -583,7 +584,9 @@ def build_parser() -> argparse.ArgumentParser:
             "--initial-since seeds only the "
             "first run. Observation input and output are uploaded only with "
             "--include-content; without it the rows carry usage, cost, timing "
-            "and attribution only."
+            "and attribution only. After each successful run, a deletion check "
+            "removes the calls whose Langfuse observation was deleted (see "
+            "--deletion-check)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         help="Sync Langfuse LLM call records to metergraph (server-coordinated cron mode)",
@@ -607,6 +610,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only sync observations from this Langfuse environment.",
     )
     _add_langfuse_attribution_selectors(sync_langfuse_parser)
+    sync_langfuse_parser.add_argument(
+        "--deletion-check", choices=("auto", "now", "off"), default="auto",
+        help=(
+            "Remove calls whose Langfuse observation was deleted. metergraph "
+            "hands out this scope's imported calls from the last 30 days a "
+            "slice at a time; the relay asks Langfuse which still exist, and "
+            "metergraph deletes the rest. Nothing is deleted when the key now "
+            "reads another Langfuse project, or when more than half of a slice "
+            "of 20 or more is missing at once. auto: a pass every 6 hours, "
+            "continued over later runs. now: start a pass on this run, e.g. "
+            "after a privacy deletion. off: skip it. (default: auto)"
+        ),
+    )
     sync_langfuse_parser.add_argument(
         "--base-url", default=None,
         help=(
@@ -1209,10 +1225,41 @@ def _run_sync_langfuse(args: argparse.Namespace) -> int:
             include_content=args.include_content,
         )
 
-    return _run_sync_pull(
+    exit_code = _run_sync_pull(
         args, source="langfuse", source_scope=source_scope, pull_window=pull_window,
         provider_errors=(LangfuseAPIError,), push_token=push_creds["METERGRAPH_APP_TOKEN"],
     )
+    if exit_code != 0 or args.deletion_check == "off":
+        return exit_code
+    ingest_base = os.environ.get("METERGRAPH_INGEST_URL")
+    mg_client = MeterGraphSyncClient(
+        ingest_base or DEFAULT_INGEST_URL, push_creds["METERGRAPH_APP_TOKEN"]
+    )
+    try:
+        outcome = run_deletion_check(
+            mg_client=mg_client, base_url=base_url, public_key=public_key,
+            secret_key=secret_key, source_scope=source_scope,
+            force=args.deletion_check == "now",
+        )
+    except DeletionCheckUnsupported as exc:
+        if args.deletion_check == "now":
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(f"Warning: {exc}; deletions in Langfuse are not propagated.", file=sys.stderr)
+        return 0
+    except DeletionCheckError as exc:
+        if exc.deleted or exc.checked:
+            print(
+                f"Error: deletion check failed part way: {exc}. Earlier slices of this run "
+                f"checked {exc.checked} call(s) and deleted {exc.deleted}; the failed slice "
+                "deleted nothing.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Error: deletion check failed, nothing was deleted: {exc}", file=sys.stderr)
+        return 1
+    print(outcome.summary(), file=sys.stderr if outcome.status == "held" else sys.stdout)
+    return 0
 
 
 def _run_sync_braintrust(args: argparse.Namespace) -> int:

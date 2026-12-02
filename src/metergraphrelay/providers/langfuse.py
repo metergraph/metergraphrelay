@@ -240,22 +240,23 @@ def retry_delay(
     return min(seconds, MAX_RETRY_SECONDS)
 
 
-def fetch_observations_page(
+def fetch_json(
     base_url: str,
+    path: str,
     *,
     public_key: str,
     secret_key: str,
-    params: dict[str, str],
+    params: dict[str, str] | None = None,
     sleep: Callable[[float], object] | None = time.sleep,
-) -> dict[str, Any]:
-    """One page of observations.
+) -> Any:
+    """GET one Langfuse public API path and parse its JSON body.
 
     A rate limit or gateway error (``RETRY_STATUSES``) is retried up to
     ``MAX_RETRIES`` times after ``retry_delay``; ``sleep=None`` disables the
     retry. Any other HTTP error fails at once.
     """
-    query = urllib.parse.urlencode(params)
-    url = f"{base_url.rstrip('/')}{OBSERVATIONS_PATH}"
+    query = urllib.parse.urlencode(params or {})
+    url = f"{base_url.rstrip('/')}{path}"
     if query:
         url = f"{url}?{query}"
     request = urllib.request.Request(
@@ -294,9 +295,24 @@ def fetch_observations_page(
         except ResponseTooLarge as exc:
             raise LangfuseAPIError(str(exc)) from exc
     try:
-        payload = json.loads(body)
+        return json.loads(body)
     except (json.JSONDecodeError, RecursionError) as exc:
         raise LangfuseAPIError(f"Langfuse API returned invalid JSON: {exc}") from exc
+
+
+def fetch_observations_page(
+    base_url: str,
+    *,
+    public_key: str,
+    secret_key: str,
+    params: dict[str, str],
+    sleep: Callable[[float], object] | None = time.sleep,
+) -> dict[str, Any]:
+    """One page of observations, retried like ``fetch_json``."""
+    payload = fetch_json(
+        base_url, OBSERVATIONS_PATH, public_key=public_key, secret_key=secret_key,
+        params=params, sleep=sleep,
+    )
     data = payload.get("data") if isinstance(payload, dict) else None
     meta = payload.get("meta") if isinstance(payload, dict) else None
     if not isinstance(data, list) or not isinstance(meta, dict):

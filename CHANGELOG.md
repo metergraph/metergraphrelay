@@ -9,6 +9,13 @@ Langfuse import:
   `sync langfuse` and the hosted import. Pass `--include-content` to copy
   observation input and output into the output file. The
   `pull_langfuse()` function's `include_content` now defaults to `False` too.
+- **`sync langfuse` propagates deletions.** After each successful run, a
+  deletion check asks Langfuse which of the scope's imported observations
+  (last 30 days) still exist and has metergraph delete the calls whose
+  observation is gone. It holds, deleting nothing, on a project change or a
+  mass disappearance. `--deletion-check {auto,now,off}` controls it (`auto`:
+  a pass every 6 hours). Needs a metergraph server with the
+  `/v1/import-sync/deletions` routes; an older server prints a warning.
 
 ## 0.8.0
 
