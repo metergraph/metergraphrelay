@@ -13,7 +13,7 @@ from openai import OpenAI
 
 from .config import ConfigError, require_credentials
 from .demo import run_demo
-from .langfuse_deletions import run_deletion_check
+from .langfuse_deletions import DeletionCheckError, run_deletion_check
 from .metergraph_sync import DeletionCheckUnsupported, MeterGraphSyncClient, MeterGraphSyncError
 from .portkey_sync import _make_content_blind, run_portkey_sync
 from .provider_sync import UNBOUNDED_COUNT, run_pull_sync
@@ -1247,8 +1247,16 @@ def _run_sync_langfuse(args: argparse.Namespace) -> int:
             return 1
         print(f"Warning: {exc}; deletions in Langfuse are not propagated.", file=sys.stderr)
         return 0
-    except (LangfuseAPIError, MeterGraphSyncError) as exc:
-        print(f"Error: deletion check failed, nothing was deleted: {exc}", file=sys.stderr)
+    except DeletionCheckError as exc:
+        if exc.deleted or exc.checked:
+            print(
+                f"Error: deletion check failed part way: {exc}. Earlier slices of this run "
+                f"checked {exc.checked} call(s) and deleted {exc.deleted}; the failed slice "
+                "deleted nothing.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Error: deletion check failed, nothing was deleted: {exc}", file=sys.stderr)
         return 1
     print(outcome.summary(), file=sys.stderr if outcome.status == "held" else sys.stdout)
     return 0

@@ -178,11 +178,15 @@ class MeterGraphSyncClient:
         try:
             _, payload = self._request("POST", path, body=body)
         except urllib.error.HTTPError as exc:
-            detail = self._parse(exc.read()).get("detail")
             if exc.code in (404, 405):
+                # Classified before the body is read: a proxy's 404 page is not JSON.
                 raise DeletionCheckUnsupported(
                     f"{what}: this metergraph server does not support deletion checks"
                 ) from exc
+            try:
+                detail = self._parse(exc.read()).get("detail")
+            except (MeterGraphSyncError, OSError):
+                detail = None
             if exc.code == 409:
                 raise StaleDeletionSlice(f"{what}: {detail or exc.reason}") from exc
             raise MeterGraphSyncError(

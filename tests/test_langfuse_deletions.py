@@ -123,12 +123,80 @@ def test_a_langfuse_failure_deletes_nothing():
     with patch.object(deletions, "fetch_project_id", return_value="p"), patch.object(
         deletions, "fetch_observations_page", side_effect=LangfuseAPIError("HTTP 500")
     ):
-        with pytest.raises(LangfuseAPIError):
+        with pytest.raises(deletions.DeletionCheckError) as raised:
             deletions.run_deletion_check(
                 mg_client=server, base_url=BASE, public_key="pk", secret_key="sk",
                 source_scope="proj", force=False, sleep=None,
             )
     assert not server.applies
+    assert (raised.value.checked, raised.value.deleted) == (0, 0)
+
+
+def test_a_later_slice_failing_reports_what_earlier_slices_deleted():
+    calls = [(i, f"obs-{i}") for i in range(6)]
+    server = FakeServer(calls, slice_size=3)
+    reads = {"n": 0}
+
+    def fetch_page(base_url, *, public_key, secret_key, params, sleep):
+        reads["n"] += 1
+        if reads["n"] > 1:
+            raise LangfuseAPIError("HTTP 500")
+        wanted = json.loads(params["filter"])[0]["value"]
+        return {"data": [{"id": i} for i in wanted if i != "obs-1"], "meta": {}}
+
+    with patch.object(deletions, "fetch_project_id", return_value="p"), patch.object(
+        deletions, "fetch_observations_page", side_effect=fetch_page
+    ):
+        with pytest.raises(deletions.DeletionCheckError) as raised:
+            deletions.run_deletion_check(
+                mg_client=server, base_url=BASE, public_key="pk", secret_key="sk",
+                source_scope="proj", force=False, sleep=None,
+            )
+    assert (raised.value.checked, raised.value.deleted) == (3, 1)
+    assert len(server.applies) == 1
+
+
+def test_a_short_page_with_a_cursor_is_followed_before_anything_counts_as_missing():
+    pages = {
+        None: {"data": [{"id": "obs-1"}], "meta": {"cursor": "c2"}},
+        "c2": {"data": [], "meta": {"cursor": "c3"}},
+        "c3": {"data": [{"id": "obs-3"}], "meta": {}},
+    }
+    seen = []
+
+    def fetch_page(base_url, *, public_key, secret_key, params, sleep):
+        seen.append(params.get("cursor"))
+        return pages[params.get("cursor")]
+
+    with patch.object(deletions, "fetch_observations_page", side_effect=fetch_page):
+        present = deletions.existing_observation_ids(
+            BASE, ["obs-1", "obs-2", "obs-3"], public_key="pk", secret_key="sk", sleep=None,
+        )
+    assert present == {"obs-1", "obs-3"} and seen == [None, "c2", "c3"]
+
+
+def test_a_repeated_continuation_cursor_aborts_the_slice():
+    def fetch_page(base_url, *, public_key, secret_key, params, sleep):
+        return {"data": [], "meta": {"cursor": "same"}}
+
+    with patch.object(deletions, "fetch_observations_page", side_effect=fetch_page):
+        with pytest.raises(LangfuseAPIError, match="repeated or malformed cursor"):
+            deletions.existing_observation_ids(BASE, ["obs-1"], public_key="pk", secret_key="sk", sleep=None)
+
+
+def test_an_older_server_is_not_wrapped_as_a_failure():
+    from metergraphrelay.metergraph_sync import DeletionCheckUnsupported
+
+    class Old(FakeServer):
+        def deletions_next(self, **kwargs):
+            raise DeletionCheckUnsupported("no routes")
+
+    with patch.object(deletions, "fetch_project_id", return_value="p"):
+        with pytest.raises(DeletionCheckUnsupported):
+            deletions.run_deletion_check(
+                mg_client=Old([]), base_url=BASE, public_key="pk", secret_key="sk",
+                source_scope="proj", force=False, sleep=None,
+            )
 
 
 def test_fetch_project_id_needs_exactly_one_project():

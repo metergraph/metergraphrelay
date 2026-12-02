@@ -684,7 +684,10 @@ traces.
 `--deletion-check now` starts a cycle on this run, for example right after
 a privacy deletion (at most once an hour; Langfuse itself takes a few
 minutes to remove a deleted trace). `--deletion-check off` skips it. A
-deletion-check failure exits nonzero with nothing deleted. A metergraph
+deletion-check failure exits nonzero; the failed slice deletes nothing, and
+the message says what earlier slices of the run checked and deleted. Before
+calling an observation missing, the relay follows Langfuse's continuation
+cursor to the end, since a page can hold fewer rows than asked. A metergraph
 server without the deletion routes (the OSS server, or a hosted one from
 before them) prints a warning and exits 0, or exits nonzero with
 `--deletion-check now`. Calls from `pull` + `push` are not covered: they

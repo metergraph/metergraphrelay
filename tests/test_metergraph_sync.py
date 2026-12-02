@@ -263,3 +263,13 @@ def test_deletion_routes_map_404_409_and_other_errors():
         with pytest.raises(MeterGraphSyncError, match="bad ids"):
             client.deletions_apply(source="langfuse", source_scope="p", cursor=None,
                                    checked_call_ids=[], missing_call_ids=[1])
+
+
+def test_a_non_json_404_from_a_proxy_still_reads_as_unsupported():
+    with patch("metergraphrelay.metergraph_sync.urllib.request.urlopen") as mock:
+        mock.side_effect = _http_error(404, b"<html>Not Found</html>")
+        with pytest.raises(DeletionCheckUnsupported):
+            _client().deletions_next(source="langfuse", source_scope="p", project_id=None, force=False)
+        mock.side_effect = _http_error(502, b"<html>Bad Gateway</html>")
+        with pytest.raises(MeterGraphSyncError, match="HTTP 502"):
+            _client().deletions_next(source="langfuse", source_scope="p", project_id=None, force=False)

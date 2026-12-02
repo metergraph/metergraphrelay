@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from metergraphrelay.cli import build_parser, main
-from metergraphrelay.langfuse_deletions import DeletionCheckOutcome
+from metergraphrelay.langfuse_deletions import DeletionCheckError, DeletionCheckOutcome
 from metergraphrelay.metergraph_sync import DeletionCheckUnsupported, MeterGraphSyncError
 from metergraphrelay.portkey_sync import SyncOutcome
 from metergraphrelay.providers.braintrust import BraintrustAPIError
@@ -1962,11 +1962,23 @@ def test_sync_langfuse_skips_the_deletion_check_when_the_import_failed(tmp_path)
 
 
 def test_sync_langfuse_deletion_check_failure_fails_the_run(tmp_path, capsys):
+    failed = DeletionCheckError(MeterGraphSyncError("HTTP 500"), checked=0, deleted=0)
     with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()), patch(
-        "metergraphrelay.cli.run_deletion_check", side_effect=MeterGraphSyncError("HTTP 500")
+        "metergraphrelay.cli.run_deletion_check", side_effect=failed
     ):
         assert main(_sync_langfuse(tmp_path)) == 1
     assert "deletion check failed, nothing was deleted" in capsys.readouterr().err
+
+
+def test_sync_langfuse_reports_deletions_made_before_a_later_failure(tmp_path, capsys):
+    failed = DeletionCheckError(MeterGraphSyncError("HTTP 500"), checked=400, deleted=2)
+    with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()), patch(
+        "metergraphrelay.cli.run_deletion_check", side_effect=failed
+    ):
+        assert main(_sync_langfuse(tmp_path)) == 1
+    err = capsys.readouterr().err
+    assert "failed part way" in err and "checked 400 call(s) and deleted 2" in err
+    assert "nothing was deleted" not in err
 
 
 def test_sync_langfuse_on_an_older_server_warns_in_auto_and_fails_in_now(tmp_path, capsys):

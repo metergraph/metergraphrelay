@@ -27,14 +27,26 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .metergraph_sync import MeterGraphSyncClient
+from .metergraph_sync import DeletionCheckUnsupported, MeterGraphSyncClient, MeterGraphSyncError
 from .providers.langfuse import LangfuseAPIError, fetch_json, fetch_observations_page
 
 SOURCE = "langfuse"
 PROJECTS_PATH = "/api/public/projects"
 IDS_PER_REQUEST = 50
+# Continuation pages one chunk of ids may take before the check gives up.
+MAX_PAGES_PER_CHUNK = 20
 # Slices per sync run. Each is up to 400 calls, so 8 Langfuse requests.
 MAX_SLICES_PER_RUN = 3
+
+
+class DeletionCheckError(Exception):
+    """A check that failed part way: earlier slices may already have deleted calls."""
+
+    def __init__(self, cause: Exception, *, checked: int, deleted: int) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.checked = checked
+        self.deleted = deleted
 
 
 @dataclass(frozen=True)
@@ -76,7 +88,13 @@ def existing_observation_ids(
     base_url: str, ids: list[str], *, public_key: str, secret_key: str,
     sleep: Callable[[float], object] | None = time.sleep,
 ) -> set[str]:
-    """Which of these observation ids Langfuse still holds."""
+    """Which of these observation ids Langfuse still holds.
+
+    A page may hold fewer rows than asked, even none, while more remain, so
+    each chunk follows its continuation cursor to the end before any id counts
+    as missing. A chunk that cannot be read to the end raises, and nothing of
+    the slice is reported.
+    """
     wanted = sorted(set(ids))
     present: set[str] = set()
     for start in range(0, len(wanted), IDS_PER_REQUEST):
@@ -89,13 +107,28 @@ def existing_observation_ids(
                 separators=(",", ":"),
             ),
         }
-        payload = fetch_observations_page(
-            base_url, public_key=public_key, secret_key=secret_key, params=params, sleep=sleep,
-        )
-        for row in payload["data"]:
-            value = row.get("id") if isinstance(row, dict) else None
-            if isinstance(value, str):
-                present.add(value)
+        seen_cursors: set[str] = set()
+        for _ in range(MAX_PAGES_PER_CHUNK):
+            payload = fetch_observations_page(
+                base_url, public_key=public_key, secret_key=secret_key, params=params, sleep=sleep,
+            )
+            for row in payload["data"]:
+                value = row.get("id") if isinstance(row, dict) else None
+                if isinstance(value, str):
+                    present.add(value)
+            cursor = payload.get("meta", {}).get("cursor")
+            if not cursor:
+                break
+            if not isinstance(cursor, str) or cursor in seen_cursors:
+                raise LangfuseAPIError(
+                    "Langfuse returned a repeated or malformed cursor while checking observation ids"
+                )
+            seen_cursors.add(cursor)
+            params = {**params, "cursor": cursor}
+        else:
+            raise LangfuseAPIError(
+                f"Langfuse returned more than {MAX_PAGES_PER_CHUNK} pages for {len(chunk)} observation ids"
+            )
     return present
 
 
@@ -106,9 +139,28 @@ def run_deletion_check(
 ) -> DeletionCheckOutcome:
     """Check up to ``max_slices`` slices of this scope's imported calls.
 
-    Raises ``LangfuseAPIError`` when Langfuse cannot be read and
-    ``MeterGraphSyncError`` when metergraph refuses; nothing is deleted then.
+    A Langfuse or metergraph failure raises ``DeletionCheckError`` carrying
+    what earlier slices of this run checked and deleted: those deletions
+    stand, and the failed slice deleted nothing.
     """
+    progress = [0, 0]  # checked, deleted by the slices applied so far
+    try:
+        return _run_slices(
+            mg_client=mg_client, base_url=base_url, public_key=public_key, secret_key=secret_key,
+            source_scope=source_scope, force=force, max_slices=max_slices, sleep=sleep,
+            progress=progress,
+        )
+    except DeletionCheckUnsupported:
+        raise  # an older server: the caller warns, nothing ran
+    except (LangfuseAPIError, MeterGraphSyncError) as exc:
+        raise DeletionCheckError(exc, checked=progress[0], deleted=progress[1]) from exc
+
+
+def _run_slices(
+    *, mg_client: MeterGraphSyncClient, base_url: str, public_key: str, secret_key: str,
+    source_scope: str, force: bool, max_slices: int,
+    sleep: Callable[[float], object] | None, progress: list[int],
+) -> DeletionCheckOutcome:
     project_id = fetch_project_id(base_url, public_key=public_key, secret_key=secret_key, sleep=sleep)
     checked = deleted = 0
     for index in range(max_slices):
@@ -135,6 +187,7 @@ def run_deletion_check(
         )
         checked += int(result.get("checked") or 0)
         deleted += int(result.get("deleted") or 0)
+        progress[:] = [checked, deleted]
         if result["status"] == "held":
             return DeletionCheckOutcome("held", checked, deleted, detail=result.get("detail"))
         if result.get("cycle_complete"):
@@ -143,6 +196,6 @@ def run_deletion_check(
 
 
 __all__ = [
-    "DeletionCheckOutcome", "LangfuseAPIError", "existing_observation_ids", "fetch_project_id",
+    "DeletionCheckError", "DeletionCheckOutcome", "LangfuseAPIError", "existing_observation_ids", "fetch_project_id",
     "run_deletion_check",
 ]
