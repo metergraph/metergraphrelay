@@ -1,0 +1,172 @@
+"""A pull against a rate-limited Langfuse loses and duplicates nothing, and resumes after a failure."""
+
+import email.message
+import io
+import json
+import urllib.error
+import urllib.parse
+from unittest.mock import patch
+
+import pytest
+
+from metergraphrelay.cli import main
+from metergraphrelay.providers.langfuse import LangfuseAPIError, pull_langfuse
+
+PAGES = 5
+PER_PAGE = 3
+
+
+def _observation(page: int, index: int) -> dict:
+    return {
+        "id": f"obs-{page}-{index}", "traceId": f"trace-{page}", "type": "GENERATION",
+        "name": "chat", "providedModelName": "gpt-4o-mini",
+        "startTime": "2026-08-06T00:00:00Z", "endTime": "2026-08-06T00:00:01Z",
+        "usageDetails": {"input": 10, "output": 5, "total": 15},
+    }
+
+
+class _Response(io.BytesIO):
+    headers: dict = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+class FakeLangfuse:
+    """Serves PAGES cursor pages; rate-limits every other request; can fail one page."""
+
+    def __init__(self, *, fail_page: int | None = None, fail_times: int = 0, rate_limit: bool = True):
+        self.rate_limit = rate_limit
+        self.requests = 0
+        self.fail_page = fail_page
+        self.fail_times = fail_times
+        self.pages_served: list[int] = []
+
+    def __call__(self, request, timeout=None):
+        self.requests += 1
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+        page = int(query.get("cursor", ["p0"])[0][1:])
+        if self.rate_limit and self.requests % 2 == 1:
+            headers = email.message.Message()
+            headers["Retry-After"] = "2"
+            raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", headers, io.BytesIO(b""))
+        if page == self.fail_page and self.fail_times:
+            self.fail_times -= 1
+            raise urllib.error.HTTPError(request.full_url, 500, "Server Error", email.message.Message(),
+                                         io.BytesIO(b""))
+        self.pages_served.append(page)
+        cursor = f"p{page + 1}" if page + 1 < PAGES else None
+        body = {"data": [_observation(page, i) for i in range(PER_PAGE)], "meta": {"cursor": cursor}}
+        return _Response(json.dumps(body).encode())
+
+
+def _pull(output, server, **overrides):
+    waits: list[float] = []
+    kwargs = dict(
+        base_url="https://cloud.langfuse.com", public_key="pk", secret_key="sk", count=10_000,
+        since=None, until="2026-08-07T00:00:00Z", trace_names=[], tags=[], environment=None,
+        route=None, output_path=str(output), sleep=waits.append,
+    )
+    kwargs.update(overrides)
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen", side_effect=server):
+        result = pull_langfuse(**kwargs)
+    return result, waits
+
+
+def _ids(output) -> list[str]:
+    return [json.loads(line)["request_id"] for line in output.read_text().splitlines()]
+
+
+EXPECTED = [f"obs-{p}-{i}" for p in range(PAGES) for i in range(PER_PAGE)]
+
+
+def test_a_rate_limited_pull_completes_with_every_row_once(tmp_path):
+    output = tmp_path / "rows.jsonl"
+    server = FakeLangfuse()
+    (imported, skipped), waits = _pull(output, server)
+    assert (imported, skipped) == (PAGES * PER_PAGE, 0)
+    assert _ids(output) == EXPECTED
+    assert len(waits) == PAGES and all(2.0 <= w <= 2.2 for w in waits)  # Retry-After honoured
+
+
+def test_a_failed_pull_resumes_from_its_last_completed_page(tmp_path):
+    output = tmp_path / "rows.jsonl"
+    first = FakeLangfuse(fail_page=3, fail_times=1)
+    with pytest.raises(LangfuseAPIError, match="HTTP 500"):
+        _pull(output, first, resume=True)
+    assert not output.exists()
+    assert len((tmp_path / "rows.jsonl.partial").read_text().splitlines()) == 3 * PER_PAGE
+    assert json.loads((tmp_path / "rows.jsonl.resume.json").read_text())["cursor"] == "p3"
+
+    second = FakeLangfuse()
+    (imported, _), _ = _pull(output, second, resume=True)
+    assert second.pages_served == [3, 4]  # pages 0-2 are not fetched again
+    assert imported == PAGES * PER_PAGE
+    assert _ids(output) == EXPECTED
+    assert not (tmp_path / "rows.jsonl.partial").exists()
+    assert not (tmp_path / "rows.jsonl.resume.json").exists()
+
+
+def test_rows_written_after_the_last_saved_page_are_dropped_on_resume(tmp_path):
+    output = tmp_path / "rows.jsonl"
+    with pytest.raises(LangfuseAPIError):
+        _pull(output, FakeLangfuse(fail_page=2, fail_times=1), resume=True)
+    partial = tmp_path / "rows.jsonl.partial"
+    # A crash mid-page left half a page behind the checkpoint.
+    with partial.open("a") as handle:
+        handle.write(json.dumps({"request_id": "half-written"}) + "\n")
+    _pull(output, FakeLangfuse(), resume=True)
+    assert _ids(output) == EXPECTED
+
+
+def test_a_checkpoint_for_another_query_is_ignored(tmp_path, capsys):
+    output = tmp_path / "rows.jsonl"
+    with pytest.raises(LangfuseAPIError):
+        _pull(output, FakeLangfuse(fail_page=2, fail_times=1), resume=True)
+    server = FakeLangfuse()
+    _pull(output, server, resume=True, route="another-route")
+    assert server.pages_served == list(range(PAGES))
+    assert "belongs to a different query" in capsys.readouterr().err
+    assert len(_ids(output)) == PAGES * PER_PAGE
+
+
+def test_without_resume_a_failure_leaves_nothing_behind(tmp_path):
+    output = tmp_path / "rows.jsonl"
+    with pytest.raises(LangfuseAPIError):
+        _pull(output, FakeLangfuse(fail_page=2, fail_times=1))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_cli_resumes_with_the_until_it_started_with(tmp_path, capsys):
+    env_file = tmp_path / ".env"
+    env_file.write_text("LANGFUSE_PUBLIC_KEY=pk-1\nLANGFUSE_SECRET_KEY=sk-1\n")
+    output = tmp_path / "out.jsonl"
+    args = ["pull", "langfuse", "--env-file", str(env_file), "--output", str(output), "-n", "10000"]
+    first = FakeLangfuse(fail_page=3, fail_times=1, rate_limit=False)
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen", side_effect=first):
+        assert main(args) == 1
+    assert "run the same command again to resume" in capsys.readouterr().err
+    started_until = json.loads((tmp_path / "out.jsonl.resume.json").read_text())["until"]
+
+    second = FakeLangfuse(rate_limit=False)
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen", side_effect=second), patch(
+        "metergraphrelay.cli.pull_langfuse", wraps=pull_langfuse
+    ) as pull:
+        assert main(args) == 0
+    assert pull.call_args.kwargs["until"] == started_until
+    assert second.pages_served == [3, 4]
+    assert len(output.read_text().splitlines()) == PAGES * PER_PAGE
+
+
+def test_the_cli_no_resume_starts_over(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("LANGFUSE_PUBLIC_KEY=pk-1\nLANGFUSE_SECRET_KEY=sk-1\n")
+    output = tmp_path / "out.jsonl"
+    args = ["pull", "langfuse", "--env-file", str(env_file), "--output", str(output), "-n", "10000"]
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen",
+               side_effect=FakeLangfuse(fail_page=3, fail_times=1, rate_limit=False)):
+        assert main(args + ["--no-resume"]) == 1
+    assert not (tmp_path / "out.jsonl.resume.json").exists()

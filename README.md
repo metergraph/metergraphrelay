@@ -227,9 +227,25 @@ either path. Rows also carry `latency_ms`, `ttft_ms`, `user_id`,
 `session_id`, `trace_name`, `release`, `version`, `prompt_name`,
 `prompt_version` and `model_parameters` when Langfuse has them.
 
-**Rate limits.** HTTP 429 and gateway errors (502, 503, 504) are retried
-up to six times, after Langfuse's `Retry-After` when it sends one, else
-after 2, 4, 8... seconds, never more than two minutes at a time.
+**Rate limits.** Langfuse Cloud allows about 30 public API requests a
+minute, so a large pull will be rate limited. HTTP 429 and gateway errors
+(502, 503, 504) are retried up to six times per request: after Langfuse's
+`Retry-After` when it sends one (never sooner, and up to a tenth later, so
+several relays do not all return at once), else after a jittered 1-2, 2-4,
+4-8... seconds, at most two minutes at a time. A pull spends at most 15
+minutes waiting in total; past that it stops with an error that says so.
+
+**Resuming.** A `pull langfuse` that stops part way (a rate limit that
+outlasts the retries, a network error) keeps what it has: each completed
+page is in `OUTPUT.partial` and the next page's cursor in
+`OUTPUT.resume.json`. Run the same command again and it continues after the
+last completed page, with the `--until` it started with, so no row is lost
+or written twice; the two files are removed once the pull completes. A
+checkpoint made with different selectors, window, count, content choice,
+route or scope is ignored and the pull starts over, as does
+`--no-resume`. `sync langfuse` needs no checkpoint file: a failed window
+stays pending on the server and the next run pulls it again, and the server
+deduplicates the rows that had already landed.
 
 **Content.** By default `pull langfuse` leaves every observation's input
 and output in Langfuse: the rows carry usage, cost, timing and attribution

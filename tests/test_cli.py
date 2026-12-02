@@ -157,6 +157,7 @@ def test_main_pull_langfuse_dispatches_to_pull_langfuse(tmp_path):
         metadata=[],
         include_content=False,
         source_scope=None,
+        resume=True,
     )
 
 
