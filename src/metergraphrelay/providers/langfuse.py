@@ -1086,7 +1086,7 @@ def pull_langfuse(
     session_id: str | None = None,
     metadata: Iterable[tuple[str, str]] = (),
     observation_types: Iterable[str] = COST_BEARING_TYPES,
-    include_content: bool = True,
+    include_content: bool = False,
     sleep: Callable[[float], object] = time.sleep,
     source_scope: str | None = None,
 ) -> tuple[int, int]:

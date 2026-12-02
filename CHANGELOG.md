@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Langfuse import:
+
+- **`pull langfuse` leaves content out by default.** Rows carry usage, cost,
+  timing and attribution only, marked `content_opted_in: false`, matching
+  `sync langfuse` and the hosted import. Pass `--include-content` to copy
+  observation input and output into the output file. The
+  `pull_langfuse()` function's `include_content` now defaults to `False` too.
+
 ## 0.8.0
 
 Langfuse import (`pull langfuse` and `sync langfuse`):

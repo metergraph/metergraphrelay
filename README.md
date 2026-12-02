@@ -231,13 +231,13 @@ either path. Rows also carry `latency_ms`, `ttft_ms`, `user_id`,
 up to six times, after Langfuse's `Retry-After` when it sends one, else
 after 2, 4, 8... seconds, never more than two minutes at a time.
 
-**Content.** By default `pull langfuse` copies every matched
-observation's input and output from Langfuse into your local JSONL file,
-and from there into metergraph via `push`. Pass `--exclude-content` to
-leave it in Langfuse: the rows then carry usage, cost, timing and
-attribution only, marked `content_opted_in: false`. (`--include-content`
-states the default explicitly.) `sync langfuse` is the other way round:
-content is uploaded only with `--include-content`.
+**Content.** By default `pull langfuse` leaves every observation's input
+and output in Langfuse: the rows carry usage, cost, timing and attribution
+only, marked `content_opted_in: false`, and no prompt or response text
+reaches your JSONL file or metergraph. Pass `--include-content` to copy
+input and output into the file (and from there into metergraph via
+`push`). `--exclude-content` states the default explicitly. `sync langfuse`
+works the same way: content is uploaded only with `--include-content`.
 
 **Re-pulling is safe.** Every row carries an import identity: the
 Langfuse observation id plus a scope for the project. metergraph stores

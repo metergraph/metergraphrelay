@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -152,7 +153,7 @@ def test_main_pull_langfuse_dispatches_to_pull_langfuse(tmp_path):
         user_id=None,
         session_id=None,
         metadata=[],
-        include_content=True,
+        include_content=False,
         source_scope=None,
     )
 
@@ -209,6 +210,52 @@ def test_main_pull_langfuse_rejects_metadata_selector_without_equals(tmp_path, c
     assert exit_code != 0
     mock_pull.assert_not_called()
     assert "--metadata expects KEY=VALUE" in capsys.readouterr().err
+
+
+def test_main_pull_langfuse_include_content_opts_in(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("LANGFUSE_PUBLIC_KEY=pk-1\nLANGFUSE_SECRET_KEY=sk-1\n")
+
+    with patch("metergraphrelay.cli.pull_langfuse", return_value=(0, 0)) as mock_pull:
+        exit_code = main(_pull_langfuse_args(env_file, tmp_path / "o.jsonl", "--include-content"))
+
+    assert exit_code == 0
+    assert mock_pull.call_args.kwargs["include_content"] is True
+
+
+def test_main_pull_langfuse_writes_no_content_by_default(tmp_path):
+    """End to end through the CLI: with no content flag, no prompt or response text lands."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("LANGFUSE_PUBLIC_KEY=pk-1\nLANGFUSE_SECRET_KEY=sk-1\n")
+    output_path = tmp_path / "out.jsonl"
+    observation = {
+        "id": "obs-secret", "traceId": "trace-1", "type": "GENERATION",
+        "name": "chat", "providedModelName": "gpt-4o-mini",
+        "startTime": "2026-08-06T00:00:00Z", "endTime": "2026-08-06T00:00:01Z",
+        "input": [{"role": "user", "content": "SECRET PROMPT TEXT"}],
+        "output": {"role": "assistant", "content": "SECRET RESPONSE TEXT"},
+        "usageDetails": {"input": 10, "output": 5, "total": 15},
+    }
+    with patch(
+        "metergraphrelay.providers.langfuse.fetch_observations_page",
+        return_value={"data": [observation], "meta": {"cursor": None}},
+    ):
+        exit_code = main(_pull_langfuse_args(env_file, output_path))
+
+    assert exit_code == 0
+    text = output_path.read_text()
+    assert "SECRET" not in text
+    row = json.loads(text.splitlines()[0])
+    assert row["content_opted_in"] is False
+    assert row["input_tokens"] == 10
+
+
+def test_pull_langfuse_help_names_excluding_content_as_the_default(capsys):
+    with pytest.raises(SystemExit):
+        main(["pull", "langfuse", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "content stays in Langfuse by default" in text
+    assert "false. (default)" in text
 
 
 def test_main_pull_langfuse_content_flags_are_mutually_exclusive(tmp_path):
