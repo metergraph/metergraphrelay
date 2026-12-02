@@ -213,3 +213,53 @@ def test_network_error_raises_sync_error():
         mock.side_effect = urllib.error.URLError("connection refused")
         with pytest.raises(MeterGraphSyncError, match="connection refused"):
             _client().acquire(source="portkey", source_scope="ws-acme")
+
+
+# --- deletion check ----------------------------------------------------------
+
+from metergraphrelay.metergraph_sync import (  # noqa: E402
+    DeletionCheckUnsupported,
+    StaleDeletionSlice,
+)
+
+
+def test_deletions_next_posts_scope_project_and_force():
+    body = json.dumps({
+        "status": "check", "detail": None, "cursor": None,
+        "calls": [{"id": 3, "observation_id": "obs-3"}], "last": True,
+    }).encode()
+    with patch("metergraphrelay.metergraph_sync.urllib.request.urlopen") as mock:
+        mock.return_value = _resp(200, body)
+        result = _client().deletions_next(
+            source="langfuse", source_scope="proj", project_id="p1", force=True
+        )
+    request = mock.call_args.args[0]
+    assert request.full_url == f"{BASE}/v1/import-sync/deletions/next"
+    assert json.loads(request.data) == {
+        "source": "langfuse", "source_scope": "proj", "project_id": "p1", "force": True,
+    }
+    assert result["calls"] == [{"id": 3, "observation_id": "obs-3"}]
+
+
+def test_deletions_next_rejects_malformed_calls():
+    body = json.dumps({"status": "check", "calls": [{"id": "3"}]}).encode()
+    with patch("metergraphrelay.metergraph_sync.urllib.request.urlopen") as mock:
+        mock.return_value = _resp(200, body)
+        with pytest.raises(MeterGraphSyncError, match="malformed"):
+            _client().deletions_next(source="langfuse", source_scope="p", project_id=None, force=False)
+
+
+def test_deletion_routes_map_404_409_and_other_errors():
+    client = _client()
+    with patch("metergraphrelay.metergraph_sync.urllib.request.urlopen") as mock:
+        mock.side_effect = _http_error(404)
+        with pytest.raises(DeletionCheckUnsupported):
+            client.deletions_next(source="langfuse", source_scope="p", project_id=None, force=False)
+        mock.side_effect = _http_error(409, b'{"detail": "cursor moved"}')
+        with pytest.raises(StaleDeletionSlice, match="cursor moved"):
+            client.deletions_apply(source="langfuse", source_scope="p", cursor=None,
+                                   checked_call_ids=[], missing_call_ids=[])
+        mock.side_effect = _http_error(422, b'{"detail": "bad ids"}')
+        with pytest.raises(MeterGraphSyncError, match="bad ids"):
+            client.deletions_apply(source="langfuse", source_scope="p", cursor=None,
+                                   checked_call_ids=[], missing_call_ids=[1])

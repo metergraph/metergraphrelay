@@ -6,6 +6,8 @@ from unittest.mock import patch
 import pytest
 
 from metergraphrelay.cli import build_parser, main
+from metergraphrelay.langfuse_deletions import DeletionCheckOutcome
+from metergraphrelay.metergraph_sync import DeletionCheckUnsupported, MeterGraphSyncError
 from metergraphrelay.portkey_sync import SyncOutcome
 from metergraphrelay.providers.braintrust import BraintrustAPIError
 from metergraphrelay.providers.langfuse import LangfuseAPIError
@@ -1612,7 +1614,9 @@ def test_sync_langfuse_dispatches_with_an_explicit_scope(tmp_path, capsys):
     )
     with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()) as run, patch(
         "metergraphrelay.cli.pull_langfuse", return_value=(2, 0)
-    ) as pull:
+    ) as pull, patch(
+        "metergraphrelay.cli.run_deletion_check", return_value=DeletionCheckOutcome("skipped")
+    ):
         exit_code = main(
             [
                 "sync", "langfuse", "--env-file", str(env_file),
@@ -1898,7 +1902,7 @@ def test_sync_langfuse_passes_its_content_choice_to_the_pull(tmp_path):
         "LANGFUSE_PUBLIC_KEY=pk-lf-1\nLANGFUSE_SECRET_KEY=sk-lf-1\n"
         "METERGRAPH_APP_TOKEN=tok-123\nMETERGRAPH_INGEST_URL=http://localhost:8080\n"
     )
-    base = ["sync", "langfuse", "--env-file", str(env_file), "--source-scope", "proj"]
+    base = ["sync", "langfuse", "--env-file", str(env_file), "--source-scope", "proj", "--deletion-check", "off"]
     for extra, expected in (([], False), (["--include-content"], True)):
         with patch("metergraphrelay.cli.run_pull_sync", return_value=SyncOutcome("completed", "done", 0)) as run, patch(
             "metergraphrelay.cli.pull_langfuse", return_value=(0, 0)
@@ -1909,3 +1913,84 @@ def test_sync_langfuse_passes_its_content_choice_to_the_pull(tmp_path):
             )
         assert pull.call_args.kwargs["include_content"] is expected
         assert run.call_args.kwargs["content_opted_in"] is expected
+
+
+
+def _sync_langfuse(tmp_path, *extra):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "LANGFUSE_PUBLIC_KEY=pk-lf-1\nLANGFUSE_SECRET_KEY=sk-lf-1\n"
+        "METERGRAPH_APP_TOKEN=tok-123\nMETERGRAPH_INGEST_URL=http://localhost:8080\n"
+    )
+    return ["sync", "langfuse", "--env-file", str(env_file), "--source-scope", "proj", *extra]
+
+
+def test_sync_langfuse_runs_the_deletion_check_after_a_successful_run(tmp_path, capsys):
+    outcome = DeletionCheckOutcome("completed", checked=3, deleted=1, cycle_complete=True)
+    with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()), patch(
+        "metergraphrelay.cli.run_deletion_check", return_value=outcome
+    ) as check:
+        assert main(_sync_langfuse(tmp_path, "--deletion-check", "now")) == 0
+    kwargs = check.call_args.kwargs
+    assert kwargs["force"] is True and kwargs["source_scope"] == "proj"
+    assert kwargs["public_key"] == "pk-lf-1" and kwargs["secret_key"] == "sk-lf-1"
+    assert "3 imported call(s) checked against Langfuse, 1 deleted" in capsys.readouterr().out
+
+
+def test_sync_langfuse_auto_does_not_force(tmp_path):
+    with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()), patch(
+        "metergraphrelay.cli.run_deletion_check", return_value=DeletionCheckOutcome("skipped")
+    ) as check:
+        assert main(_sync_langfuse(tmp_path)) == 0
+    assert check.call_args.kwargs["force"] is False
+
+
+def test_sync_langfuse_deletion_check_off_skips_it(tmp_path):
+    with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()), patch(
+        "metergraphrelay.cli.run_deletion_check"
+    ) as check:
+        assert main(_sync_langfuse(tmp_path, "--deletion-check", "off")) == 0
+    check.assert_not_called()
+
+
+def test_sync_langfuse_skips_the_deletion_check_when_the_import_failed(tmp_path):
+    with patch("metergraphrelay.cli.run_pull_sync", return_value=SyncOutcome("failed", "boom", 1)), patch(
+        "metergraphrelay.cli.run_deletion_check"
+    ) as check:
+        assert main(_sync_langfuse(tmp_path, "--deletion-check", "now")) == 1
+    check.assert_not_called()
+
+
+def test_sync_langfuse_deletion_check_failure_fails_the_run(tmp_path, capsys):
+    with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()), patch(
+        "metergraphrelay.cli.run_deletion_check", side_effect=MeterGraphSyncError("HTTP 500")
+    ):
+        assert main(_sync_langfuse(tmp_path)) == 1
+    assert "deletion check failed, nothing was deleted" in capsys.readouterr().err
+
+
+def test_sync_langfuse_on_an_older_server_warns_in_auto_and_fails_in_now(tmp_path, capsys):
+    unsupported = DeletionCheckUnsupported("deletion check: no routes")
+    with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()), patch(
+        "metergraphrelay.cli.run_deletion_check", side_effect=unsupported
+    ):
+        assert main(_sync_langfuse(tmp_path)) == 0
+        assert "Warning:" in capsys.readouterr().err
+        assert main(_sync_langfuse(tmp_path, "--deletion-check", "now")) == 1
+
+
+def test_sync_langfuse_held_check_goes_to_stderr(tmp_path, capsys):
+    held = DeletionCheckOutcome("held", detail="another project")
+    with patch("metergraphrelay.cli.run_pull_sync", return_value=_completed_outcome()), patch(
+        "metergraphrelay.cli.run_deletion_check", return_value=held
+    ):
+        assert main(_sync_langfuse(tmp_path)) == 0
+    assert "Deletion check held: another project" in capsys.readouterr().err
+
+
+def test_sync_langfuse_help_describes_the_deletion_check(capsys):
+    with pytest.raises(SystemExit):
+        main(["sync", "langfuse", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "--deletion-check {auto,now,off}" in text
+    assert "\u2014" not in text

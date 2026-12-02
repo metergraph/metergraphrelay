@@ -11,6 +11,8 @@ from .push import DEFAULT_INGEST_URL  # single source of truth for the server ho
 ACQUIRE_PATH = "/v1/import-sync/acquire"
 LEASES_PATH = "/v1/import-sync/leases"
 STATE_PATH = "/v1/import-sync/state"
+DELETIONS_NEXT_PATH = "/v1/import-sync/deletions/next"
+DELETIONS_APPLY_PATH = "/v1/import-sync/deletions/apply"
 _LEASE_LOST_STATUSES = frozenset({404, 409, 410})
 _ACQUIRED_REQUIRED_FIELDS = ("lease_id", "window_start", "window_end", "lease_expires_at")
 
@@ -21,6 +23,14 @@ class MeterGraphSyncError(Exception):
 
 class LeaseLostError(MeterGraphSyncError):
     """Raised when a lease is no longer held (renew/complete on an expired/stolen lease)."""
+
+
+class DeletionCheckUnsupported(MeterGraphSyncError):
+    """The server has no deletion-check routes (an older metergraph)."""
+
+
+class StaleDeletionSlice(MeterGraphSyncError):
+    """The server's deletion cursor moved, or the scope belongs to a hosted connection."""
 
 
 @dataclass(frozen=True)
@@ -124,6 +134,63 @@ class MeterGraphSyncClient:
             self._lease_call("DELETE", f"{LEASES_PATH}/{self._quote(lease_id)}")
         except LeaseLostError:
             return  # already gone — nothing to release
+
+    def deletions_next(
+        self, *, source: str, source_scope: str, project_id: str | None, force: bool
+    ) -> dict:
+        """The next slice of this scope's imported calls to check, or why there is none."""
+        payload = self._deletion_call(
+            DELETIONS_NEXT_PATH,
+            {"source": source, "source_scope": source_scope, "project_id": project_id, "force": force},
+            "deletion check",
+        )
+        status = payload.get("status")
+        if status not in ("check", "skipped", "held"):
+            raise MeterGraphSyncError(f"deletion check returned an unknown status: {status!r}")
+        calls = payload.get("calls")
+        if not isinstance(calls, list) or not all(
+            isinstance(c, dict) and isinstance(c.get("id"), int)
+            and isinstance(c.get("observation_id"), str) for c in calls
+        ):
+            raise MeterGraphSyncError("deletion check returned malformed calls")
+        return payload
+
+    def deletions_apply(
+        self, *, source: str, source_scope: str, cursor: dict | None,
+        checked_call_ids: list[int], missing_call_ids: list[int],
+    ) -> dict:
+        """Report which of the slice's calls the provider no longer has."""
+        payload = self._deletion_call(
+            DELETIONS_APPLY_PATH,
+            {
+                "source": source, "source_scope": source_scope, "cursor": cursor,
+                "checked_call_ids": checked_call_ids, "missing_call_ids": missing_call_ids,
+            },
+            "deletion apply",
+        )
+        if payload.get("status") not in ("completed", "held"):
+            raise MeterGraphSyncError(
+                f"deletion apply returned an unknown status: {payload.get('status')!r}"
+            )
+        return payload
+
+    def _deletion_call(self, path: str, body: dict, what: str) -> dict:
+        try:
+            _, payload = self._request("POST", path, body=body)
+        except urllib.error.HTTPError as exc:
+            detail = self._parse(exc.read()).get("detail")
+            if exc.code in (404, 405):
+                raise DeletionCheckUnsupported(
+                    f"{what}: this metergraph server does not support deletion checks"
+                ) from exc
+            if exc.code == 409:
+                raise StaleDeletionSlice(f"{what}: {detail or exc.reason}") from exc
+            raise MeterGraphSyncError(
+                f"{what} failed: HTTP {exc.code} {detail or exc.reason}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise MeterGraphSyncError(f"{what} failed: {exc.reason}") from exc
+        return payload
 
     def get_state(self, *, source: str, source_scope: str) -> dict:
         query = urllib.parse.urlencode({"source": source, "source_scope": source_scope})
