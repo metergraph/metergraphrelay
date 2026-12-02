@@ -1205,6 +1205,8 @@ def _run_sync_langfuse(args: argparse.Namespace) -> int:
             user_id=args.user_id,
             session_id=args.session_id,
             metadata=metadata,
+            # The sync's own choice: pull_langfuse leaves content out by default.
+            include_content=args.include_content,
         )
 
     return _run_sync_pull(

@@ -1890,3 +1890,22 @@ def test_sync_langsmith_requires_the_langsmith_credential(tmp_path, capsys):
     assert main(["sync", "langsmith", "--env-file", str(env_file), "--project", "p",
                  "--source-scope", "p"]) == 1
     assert "LANGSMITH_API_KEY" in capsys.readouterr().err
+
+
+def test_sync_langfuse_passes_its_content_choice_to_the_pull(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "LANGFUSE_PUBLIC_KEY=pk-lf-1\nLANGFUSE_SECRET_KEY=sk-lf-1\n"
+        "METERGRAPH_APP_TOKEN=tok-123\nMETERGRAPH_INGEST_URL=http://localhost:8080\n"
+    )
+    base = ["sync", "langfuse", "--env-file", str(env_file), "--source-scope", "proj"]
+    for extra, expected in (([], False), (["--include-content"], True)):
+        with patch("metergraphrelay.cli.run_pull_sync", return_value=SyncOutcome("completed", "done", 0)) as run, patch(
+            "metergraphrelay.cli.pull_langfuse", return_value=(0, 0)
+        ) as pull:
+            assert main(base + extra) == 0
+            run.call_args.kwargs["pull_window"](
+                window_start="a", window_end="b", output_path="/tmp/x", import_context=None, on_progress=None,
+            )
+        assert pull.call_args.kwargs["include_content"] is expected
+        assert run.call_args.kwargs["content_opted_in"] is expected
