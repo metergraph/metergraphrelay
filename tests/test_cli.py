@@ -417,9 +417,8 @@ def test_main_pull_langfuse_until_defaults_to_command_start_time(tmp_path):
     ) as mock_pull:
         main(["pull", "langfuse", "--env-file", str(env_file)])
 
-    until_value = mock_pull.call_args.kwargs["until"]
-    assert until_value is not None
-    datetime.fromisoformat(until_value)
+    # The CLI leaves the end to pull_langfuse: now, or a matching checkpoint's.
+    assert mock_pull.call_args.kwargs["until"] is None
 
 
 def test_main_pull_langfuse_repeatable_trace_name_and_tag(tmp_path):

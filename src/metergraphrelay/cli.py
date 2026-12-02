@@ -25,8 +25,8 @@ from .providers.braintrust import (
 from .providers.langfuse import (
     DEFAULT_LANGFUSE_HOST,
     LangfuseAPIError,
+    clear_resume_checkpoint,
     pull_langfuse,
-    resume_until,
 )
 from .providers.langsmith import DEFAULT_LANGSMITH_URL, LangSmithAPIError, pull_langsmith
 from .providers.phoenix import DEFAULT_PHOENIX_URL, PhoenixAPIError, pull_phoenix
@@ -1084,11 +1084,11 @@ def _run_pull_langfuse(args: argparse.Namespace) -> int:
         args.base_url or os.environ.get("LANGFUSE_BASE_URL") or DEFAULT_LANGFUSE_HOST
     )
     resume = not args.no_resume
-    until = (
-        args.until
-        or (resume_until(args.output) if resume else None)
-        or datetime.now(timezone.utc).isoformat()
-    )
+    if not resume:
+        # Starting over: an abandoned checkpoint must not be resumed later.
+        clear_resume_checkpoint(args.output)
+    # None: now, or the end a matching checkpoint started with.
+    until = args.until
     try:
         metadata = _langfuse_metadata_selectors(args.metadata)
     except ConfigError as exc:

@@ -1124,6 +1124,10 @@ def default_import_scope(base_url: str, public_key: str) -> str:
 
 
 RESUME_VERSION = 1
+_UNTIL_PLACEHOLDER = "<until>"
+# A long wait is slept in steps, renewing a sync lease (15 min, renewed every
+# 5) after each.
+WAIT_STEP_SECONDS = 60.0
 
 
 def _resume_key(base_url: str, public_key: str, base_params: dict[str, str], *, count: int,
@@ -1173,27 +1177,41 @@ def _own_regular_file(path: str) -> bool:
 class _ResumeCheckpoint:
     """``<output>.partial`` (rows of completed pages) and ``<output>.resume.json``."""
 
-    def __init__(self, output_path: str, *, key: str, until: str) -> None:
+    def __init__(self, output_path: str, *, key: str) -> None:
         self.partial_path = f"{output_path}.partial"
         self.path = f"{output_path}.resume.json"
         self.key = key
-        self.until = until
+        self.until: str | None = None
 
-    def load(self) -> dict | None:
-        """The saved state for this query, or None (stale files are removed)."""
+    def _read(self) -> dict | None:
+        if not (_own_regular_file(self.path) and _own_regular_file(self.partial_path)):
+            return None
+        try:
+            with open(self.path) as handle:
+                saved = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        return saved if isinstance(saved, dict) else None
+
+    def saved_until(self) -> str | None:
+        """The ``until`` a checkpoint for this same query started with, if any."""
+        saved = self._read()
+        if saved is None or saved.get("version") != RESUME_VERSION or saved.get("key") != self.key:
+            return None
+        until = saved.get("until")
+        return until if isinstance(until, str) else None
+
+    def load(self, until: str) -> dict | None:
+        """The saved state for this query and ``until``, or None (stale files are removed)."""
+        self.until = until
         if not os.path.lexists(self.path):
             self._remove(self.partial_path)
             return None
-        saved = None
-        if _own_regular_file(self.path) and _own_regular_file(self.partial_path):
-            try:
-                with open(self.path) as handle:
-                    saved = json.load(handle)
-            except (OSError, ValueError):
-                saved = None
+        saved = self._read()
         valid = (
             isinstance(saved, dict) and saved.get("version") == RESUME_VERSION
-            and saved.get("key") == self.key and isinstance(saved.get("cursor"), str)
+            and saved.get("key") == self.key and saved.get("until") == until
+            and isinstance(saved.get("cursor"), str)
             and all(isinstance(saved.get(k), int) for k in ("imported", "skipped", "pages", "items"))
             and isinstance(saved.get("used_cursors"), list)
             and os.path.exists(self.partial_path)
@@ -1244,21 +1262,13 @@ class _ResumeCheckpoint:
             pass
 
 
-def resume_until(output_path: str) -> str | None:
-    """The ``until`` a saved pull checkpoint for this output was made with, if any.
-
-    ``pull langfuse`` defaults ``--until`` to now, which would change the query
-    on every run; a resumed pull reuses the one it started with.
-    """
-    path = f"{output_path}.resume.json"
-    if not _own_regular_file(path):
-        return None
-    try:
-        with open(path) as handle:
-            until = json.load(handle).get("until")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return until if isinstance(until, str) else None
+def clear_resume_checkpoint(output_path: str) -> None:
+    """Remove a pull's checkpoint files, for a pull that starts over (``--no-resume``)."""
+    for path in (f"{output_path}.resume.json", f"{output_path}.partial"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _cleanup_temp_file(tmp_path: str) -> None:
@@ -1275,7 +1285,7 @@ def pull_langfuse(
     secret_key: str,
     count: int,
     since: str | None,
-    until: str,
+    until: str | None,
     trace_names: list[str],
     tags: list[str],
     environment: str | None,
@@ -1299,6 +1309,9 @@ def pull_langfuse(
     same query continues from there instead of starting over (a rate limit
     that outlasts the retries, a network failure). Both files go once the
     pull completes.
+
+    ``until`` None means now, or, when resuming a checkpoint made for this
+    same query, the ``until`` that checkpoint started with.
     """
     if import_context is None:
         # Every pulled row carries an import identity, not only sync's: without
@@ -1307,17 +1320,34 @@ def pull_langfuse(
             source="langfuse",
             source_scope=source_scope or default_import_scope(base_url, public_key),
         )
-    base_params = build_base_params(
-        until=until,
-        since=since,
-        trace_names=trace_names,
-        tags=tags,
-        environment=environment,
-        observation_types=observation_types,
-        user_id=user_id,
-        session_id=session_id,
-        metadata=list(metadata),
-    )
+    def params_until(value: str) -> dict[str, str]:
+        return build_base_params(
+            until=value,
+            since=since,
+            trace_names=trace_names,
+            tags=tags,
+            environment=environment,
+            observation_types=observation_types,
+            user_id=user_id,
+            session_id=session_id,
+            metadata=list(metadata),
+        )
+
+    checkpoint: _ResumeCheckpoint | None = None
+    if resume:
+        # The query without its end: a checkpoint is for this query whatever
+        # --until it started with, and the end is compared on its own.
+        checkpoint = _ResumeCheckpoint(
+            output_path,
+            key=_resume_key(base_url, public_key, params_until(_UNTIL_PLACEHOLDER), count=count,
+                            include_content=include_content, route=route,
+                            scope=import_context.source_scope),
+        )
+    if until is None:
+        until = (checkpoint.saved_until() if checkpoint is not None else None) or (
+            datetime.now(timezone.utc).isoformat()
+        )
+    base_params = params_until(until)
     budget = RetryBudget()
     imported = 0
     skipped = 0
@@ -1328,21 +1358,18 @@ def pull_langfuse(
 
     def wait(seconds: float) -> None:
         # A rate-limit wait is progress as far as a sync lease is concerned:
-        # renew after each one, so a long Retry-After cannot expire it.
-        sleep(seconds)
-        if on_progress is not None:
-            on_progress()
+        # sleep in steps and renew after each, so even a long Retry-After
+        # never outlasts the lease.
+        remaining = seconds
+        while remaining > 0:
+            step = min(remaining, WAIT_STEP_SECONDS)
+            sleep(step)
+            remaining -= step
+            if on_progress is not None:
+                on_progress()
 
-    checkpoint: _ResumeCheckpoint | None = None
-    if resume:
-        checkpoint = _ResumeCheckpoint(
-            output_path,
-            key=_resume_key(base_url, public_key, base_params, count=count,
-                            include_content=include_content, route=route,
-                            scope=import_context.source_scope),
-            until=until,
-        )
-        saved = checkpoint.load()
+    if checkpoint is not None:
+        saved = checkpoint.load(until)
         if saved is not None:
             cursor = saved["cursor"]
             imported, skipped = saved["imported"], saved["skipped"]

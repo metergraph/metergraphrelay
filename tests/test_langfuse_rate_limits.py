@@ -40,6 +40,7 @@ class FakeLangfuse:
 
     def __init__(self, *, fail_page: int | None = None, fail_times: int = 0, rate_limit: bool = True):
         self.rate_limit = rate_limit
+        self.untils: list[str | None] = []
         self.requests = 0
         self.fail_page = fail_page
         self.fail_times = fail_times
@@ -58,6 +59,7 @@ class FakeLangfuse:
             raise urllib.error.HTTPError(request.full_url, 500, "Server Error", email.message.Message(),
                                          io.BytesIO(b""))
         self.pages_served.append(page)
+        self.untils.append(urllib.parse.unquote(urllib.parse.urlparse(request.full_url).query))
         cursor = f"p{page + 1}" if page + 1 < PAGES else None
         body = {"data": [_observation(page, i) for i in range(PER_PAGE)], "meta": {"cursor": cursor}}
         return _Response(json.dumps(body).encode())
@@ -152,11 +154,9 @@ def test_the_cli_resumes_with_the_until_it_started_with(tmp_path, capsys):
     started_until = json.loads((tmp_path / "out.jsonl.resume.json").read_text())["until"]
 
     second = FakeLangfuse(rate_limit=False)
-    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen", side_effect=second), patch(
-        "metergraphrelay.cli.pull_langfuse", wraps=pull_langfuse
-    ) as pull:
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen", side_effect=second):
         assert main(args) == 0
-    assert pull.call_args.kwargs["until"] == started_until
+    assert second.untils and all(started_until in q for q in second.untils)
     assert second.pages_served == [3, 4]
     assert len(output.read_text().splitlines()) == PAGES * PER_PAGE
 
@@ -190,3 +190,72 @@ def test_checkpoint_files_are_private_and_never_followed_through_a_symlink(tmp_p
     _pull(output, server, resume=True)
     assert server.pages_served == list(range(PAGES))
     assert _ids(output) == EXPECTED
+
+
+def test_a_checkpoint_for_another_query_does_not_lend_its_until(tmp_path):
+    output = tmp_path / "rows.jsonl"
+    with pytest.raises(LangfuseAPIError):
+        _pull(output, FakeLangfuse(fail_page=2, fail_times=1), resume=True, until=None)
+    stale_until = json.loads((tmp_path / "rows.jsonl.resume.json").read_text())["until"]
+    server = FakeLangfuse()
+    _pull(output, server, resume=True, until=None, route="another-route")
+    assert server.pages_served == list(range(PAGES))
+    assert not any(stale_until in q for q in server.untils)
+
+
+def test_an_explicit_until_that_differs_starts_over(tmp_path):
+    output = tmp_path / "rows.jsonl"
+    with pytest.raises(LangfuseAPIError):
+        _pull(output, FakeLangfuse(fail_page=2, fail_times=1), resume=True)
+    server = FakeLangfuse()
+    _pull(output, server, resume=True, until="2026-08-08T00:00:00Z")
+    assert server.pages_served == list(range(PAGES))
+
+
+def test_no_resume_clears_an_abandoned_checkpoint(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("LANGFUSE_PUBLIC_KEY=pk-1\nLANGFUSE_SECRET_KEY=sk-1\n")
+    output = tmp_path / "out.jsonl"
+    args = ["pull", "langfuse", "--env-file", str(env_file), "--output", str(output), "-n", "10000"]
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen",
+               side_effect=FakeLangfuse(fail_page=3, fail_times=1, rate_limit=False)):
+        assert main(args) == 1
+    assert (tmp_path / "out.jsonl.resume.json").exists()
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen",
+               side_effect=FakeLangfuse(rate_limit=False)):
+        assert main(args + ["--no-resume"]) == 0
+    assert not (tmp_path / "out.jsonl.resume.json").exists()
+    assert not (tmp_path / "out.jsonl.partial").exists()
+    # A later default run starts fresh, not from the abandoned cursor.
+    server = FakeLangfuse(rate_limit=False)
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen", side_effect=server):
+        assert main(args) == 0
+    assert server.pages_served == list(range(PAGES))
+
+
+def test_a_long_wait_is_slept_in_steps_that_renew_progress(tmp_path):
+    sleeps: list[float] = []
+    ticks: list[int] = []
+    server = FakeLangfuse()
+    headers_after = "700"
+
+    def limited(request, timeout=None):
+        if not sleeps:
+            headers = email.message.Message()
+            headers["Retry-After"] = headers_after
+            raise urllib.error.HTTPError(request.full_url, 429, "Too Many", headers, io.BytesIO(b""))
+        server.rate_limit = False
+        return server(request, timeout)
+
+    with patch("metergraphrelay.providers.langfuse.urllib.request.urlopen", side_effect=limited), patch(
+        "metergraphrelay.providers.langfuse.random.random", return_value=0.0
+    ):
+        pull_langfuse(
+            base_url="https://cloud.langfuse.com", public_key="pk", secret_key="sk", count=10_000,
+            since=None, until="2026-08-07T00:00:00Z", trace_names=[], tags=[], environment=None,
+            route=None, output_path=str(tmp_path / "o.jsonl"), sleep=sleeps.append,
+            on_progress=lambda: ticks.append(len(sleeps)),
+        )
+    assert sum(sleeps) == 700.0 and max(sleeps) <= 60.0
+    # A progress tick (lease renewal) after every step of the wait.
+    assert [t for t in ticks if t <= len(sleeps)][: len(sleeps)] == list(range(1, len(sleeps) + 1))
