@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import stat
 import email.utils
 import hashlib
 import json
@@ -1141,6 +1142,34 @@ def _resume_key(base_url: str, public_key: str, base_params: dict[str, str], *, 
     return hashlib.sha256(material.encode()).hexdigest()
 
 
+def _open_private(path: str, *, append: bool):
+    """Open ``path`` for writing as the owner only (0600), never through a symlink.
+
+    The rows can hold prompt and response text, so they get the private mode
+    the old ``mkstemp`` temp file had.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    flags |= os.O_APPEND if append else os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):
+        pass
+    return os.fdopen(fd, "a" if append else "w")
+
+
+def _own_regular_file(path: str) -> bool:
+    """True for a regular file (not a symlink) this user owns."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    getuid = getattr(os, "getuid", None)
+    return getuid is None or info.st_uid == getuid()
+
+
 class _ResumeCheckpoint:
     """``<output>.partial`` (rows of completed pages) and ``<output>.resume.json``."""
 
@@ -1152,14 +1181,16 @@ class _ResumeCheckpoint:
 
     def load(self) -> dict | None:
         """The saved state for this query, or None (stale files are removed)."""
-        try:
-            with open(self.path) as handle:
-                saved = json.load(handle)
-        except FileNotFoundError:
+        if not os.path.lexists(self.path):
             self._remove(self.partial_path)
             return None
-        except (OSError, ValueError):
-            saved = None
+        saved = None
+        if _own_regular_file(self.path) and _own_regular_file(self.partial_path):
+            try:
+                with open(self.path) as handle:
+                    saved = json.load(handle)
+            except (OSError, ValueError):
+                saved = None
         valid = (
             isinstance(saved, dict) and saved.get("version") == RESUME_VERSION
             and saved.get("key") == self.key and isinstance(saved.get("cursor"), str)
@@ -1181,19 +1212,25 @@ class _ResumeCheckpoint:
     def _truncate_to(self, rows: int) -> None:
         # Rows written after the last saved page (a crash mid-page) are dropped:
         # that page is fetched again.
-        with open(self.partial_path, "r+") as handle:
+        fd = os.open(self.partial_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r+") as handle:
             for _ in range(rows):
                 if not handle.readline():
                     break
             handle.truncate(handle.tell())
 
     def save(self, **state: Any) -> None:
-        tmp = f"{self.path}.tmp"
-        with open(tmp, "w") as handle:
-            json.dump({"version": RESUME_VERSION, "key": self.key, "until": self.until, **state}, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, self.path)
+        directory = os.path.dirname(self.path) or "."
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(self.path)}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                json.dump({"version": RESUME_VERSION, "key": self.key, "until": self.until, **state}, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            _cleanup_temp_file(tmp)
+            raise
 
     def clear(self) -> None:
         self._remove(self.path)
@@ -1213,8 +1250,11 @@ def resume_until(output_path: str) -> str | None:
     ``pull langfuse`` defaults ``--until`` to now, which would change the query
     on every run; a resumed pull reuses the one it started with.
     """
+    path = f"{output_path}.resume.json"
+    if not _own_regular_file(path):
+        return None
     try:
-        with open(f"{output_path}.resume.json") as handle:
+        with open(path) as handle:
             until = json.load(handle).get("until")
     except (OSError, ValueError, AttributeError):
         return None
@@ -1314,7 +1354,7 @@ def pull_langfuse(
                 file=sys.stderr,
             )
         tmp_path = checkpoint.partial_path
-        f = open(tmp_path, "a" if saved is not None else "w")
+        f = _open_private(tmp_path, append=saved is not None)
     else:
         output_dir = os.path.dirname(output_path) or "."
         fd, tmp_path = tempfile.mkstemp(

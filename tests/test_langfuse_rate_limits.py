@@ -170,3 +170,23 @@ def test_the_cli_no_resume_starts_over(tmp_path):
                side_effect=FakeLangfuse(fail_page=3, fail_times=1, rate_limit=False)):
         assert main(args + ["--no-resume"]) == 1
     assert not (tmp_path / "out.jsonl.resume.json").exists()
+
+
+def test_checkpoint_files_are_private_and_never_followed_through_a_symlink(tmp_path):
+    import os
+    import stat
+
+    output = tmp_path / "rows.jsonl"
+    with pytest.raises(LangfuseAPIError):
+        _pull(output, FakeLangfuse(fail_page=2, fail_times=1), resume=True)
+    for name in ("rows.jsonl.partial", "rows.jsonl.resume.json"):
+        assert stat.S_IMODE(os.stat(tmp_path / name).st_mode) == 0o600
+
+    # A symlinked checkpoint is not trusted: the pull starts over.
+    target = tmp_path / "elsewhere.json"
+    (tmp_path / "rows.jsonl.resume.json").rename(target)
+    (tmp_path / "rows.jsonl.resume.json").symlink_to(target)
+    server = FakeLangfuse()
+    _pull(output, server, resume=True)
+    assert server.pages_served == list(range(PAGES))
+    assert _ids(output) == EXPECTED
