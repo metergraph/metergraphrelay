@@ -139,3 +139,127 @@ def test_native_search_item_recognition_is_separate_from_execution_and_billing()
         ('responses', None, None),
     ]:
         assert search_item_kind(item, api) == expected
+
+
+@pytest.mark.parametrize('response,expected', [
+    ({'stop_reason':'end_turn','content':[
+        {'type':'server_tool_use','name':'web_search'}, {'type':'web_search_tool_result'},
+        {'type':'text','text':'Example answer'}]}, False),
+    ({'stop_reason':'end_turn','content':[
+        {'type':'server_tool_use','name':'web_search'}, {'type':'web_search_tool_result'}]}, None),
+    ({'stop_reason':'pause_turn','content':[
+        {'type':'server_tool_use','name':'web_search'}, {'type':'text','text':'Still searching'}]}, None),
+    ({'stop_reason':'end_turn','content':[{'type':'server_tool_use','name':'web_search'},
+        {'type':'unknown_item'},{'type':'text','text':'Example answer'}]}, None),
+    ({'stop_reason':'refusal','content':[{'type':'web_search_tool_result'},
+        {'type':'refusal','refusal':'Policy'}]}, True),
+    ({'status':'completed','output':[{'type':'search_results'},
+        {'type':'message','content':[{'type':'output_text','text':'Example answer'}]}]}, False),
+    ({'status':'completed','output':[{'type':'search_results'}]}, None),
+    ({'status':'in_progress','output':[{'type':'search_results'},
+        {'type':'message','content':[{'type':'output_text','text':'Partial answer'}]}]}, None),
+    ({'status':'completed','output':[{'type':'search_results'},
+        {'type':'message','content':[{'type':'refusal','refusal':'Policy'}]}]}, True),
+    ({'status':'completed','steps':[{'type':'google_search_call'}, {'type':'google_search_result'},
+        {'type':'model_output','content':[{'type':'text','text':'Example answer'}]}]}, False),
+    ({'status':'completed','steps':[{'type':'google_search_result'}]}, None),
+    ({'status':'in_progress','steps':[
+        {'type':'model_output','content':[{'type':'text','text':'Partial answer'}]}]}, None),
+    ({'status':'failed','steps':[
+        {'type':'model_output','content':[{'type':'text','text':'Partial answer'}]}]}, None),
+    ({'status':'completed','steps':[{'type':'unknown_item'},
+        {'type':'model_output','content':[{'type':'text','text':'Example answer'}]}]}, None),
+    ({'status':'completed','steps':[
+        {'type':'model_output','content':[{'type':'unknown_item'}]}]}, None),
+])
+def test_searched_response_assessment(response, expected):
+    from metergraphrelay.reliability import reliability_fields
+    row = reliability_fields(response=response)
+    assert row['refusal_signal'] is expected
+    assert row['response_received'] is True
+
+
+@pytest.mark.parametrize('raw,expected', [
+    ({'status':'completed','output':[{'type':'search_results'},
+        {'type':'message','content':[{'type':'output_text','text':'Example answer'}]}]}, False),
+    ({'status':'completed','output':[{'type':'search_results'},
+        {'type':'message','content':[{'type':'refusal','refusal':'Policy'}]}]}, True),
+    ('Example answer', None), ('{bad json', None),
+])
+def test_native_json_exports_use_shared_assessment(raw, expected):
+    import json
+    from metergraphrelay.reliability import reliability_fields
+    wire = json.dumps(raw) if isinstance(raw, dict) else raw
+    assert reliability_fields(response=wire)['refusal_signal'] is expected
+    assert reliability_fields(attributes={'output.value':wire})['refusal_signal'] is expected
+
+
+@pytest.mark.parametrize('adapter', ['portkey', 'langfuse', 'langsmith', 'braintrust', 'phoenix'])
+@pytest.mark.parametrize('response,expected', [
+    ({'stop_reason':'end_turn','content':[{'type':'server_tool_use','name':'web_search'},
+        {'type':'web_search_tool_result'}, {'type':'text','text':'Example answer'}]}, False),
+    ({'status':'completed','output':[{'type':'search_results'},
+        {'type':'message','content':[{'type':'output_text','text':'Example answer'}]}]}, False),
+    ({'status':'completed','steps':[{'type':'google_search_call'}, {'type':'google_search_result'},
+        {'type':'model_output','content':[{'type':'text','text':'Example answer'}]}]}, False),
+    ({'status':'completed','output':[{'type':'search_results'},
+        {'type':'message','content':[{'type':'refusal','refusal':'Policy'}]}]}, True),
+    ({'status':'in_progress','steps':[{'type':'google_search_call'}]}, None),
+    ('Example answer', None),
+])
+def test_import_adapters_use_shared_native_assessment(adapter, response, expected):
+    import json
+    from metergraphrelay.providers.langfuse import normalize_observation
+    from metergraphrelay.providers.langsmith import normalize_run
+    from metergraphrelay.providers.braintrust import normalize_span as braintrust_span
+    from metergraphrelay.providers.phoenix import normalize_span as phoenix_span
+    stamp = '2026-11-01T00:00:00Z'
+    if adapter == 'portkey':
+        row = normalize_portkey_row({'id':'event-1','trace_id':'trace-1','created_at':stamp,
+            'ai_org':'example','ai_model':'example-model','request':{},'response':response})
+    elif adapter == 'langfuse':
+        row = normalize_observation({'id':'event-1','traceId':'trace-1','startTime':stamp,
+            'model':'example-model','output':response},route_override=None)
+    elif adapter == 'langsmith':
+        row = normalize_run({'id':'event-1','start_time':stamp,'outputs':response},route_override=None)
+    elif adapter == 'braintrust':
+        row = braintrust_span({'id':'event-1','created':stamp,'metrics':{},'output':response},route_override=None)
+    else:
+        row = phoenix_span({'id':'event-1','start_time':stamp,'attributes':{
+            'output.value':json.dumps(response) if isinstance(response, dict) else response}},
+            project='synthetic',route_override=None)
+    assert row['refusal_signal'] is expected
+    assert 'availability' not in row and 'refused' not in row
+
+
+@pytest.mark.parametrize('response', [
+    {'status':'completed','steps':[
+        {'type':'model_output','content':[{'type':'text','text':'Earlier answer'}]},
+        {'type':'user_input','content':[{'type':'text','text':'Next question'}]}]},
+    {'stop_reason':'end_turn','content':[{'type':'web_search_tool_result'},
+        {'type':'thinking','thinking':'Searching'}]},
+])
+def test_search_history_and_thinking_are_not_an_answer(response):
+    from metergraphrelay.reliability import reliability_fields
+    assert reliability_fields(response=response)['refusal_signal'] is None
+
+
+def test_unwrapping_keeps_every_generation_finish_reason():
+    from metergraphrelay.reliability import reliability_fields
+    output = {'generations': [[
+        {'generation_info': {'finish_reason':'stop'}, 'message': {'kwargs': {'content':'Answer'}}},
+        {'generation_info': {'finish_reason':'content_filter'}, 'message': {'kwargs': {'content':''}}},
+    ]]}
+    assert 'content_filter' in reliability_fields(response=output)['otel']['finish_reasons']
+
+
+@pytest.mark.parametrize('response', [
+    {'stop_reason': [], 'content':[{'type':'text','text':'Example'}]},
+    {'stop_reason': {}, 'content':[{'type':'text','text':'Example'}]},
+    {'stop_reason':'end_turn','content':[{'type':[]}]},
+    {'status':'completed','steps':[{'type':[]},
+        {'type':'model_output','content':[{'type':'text','text':'Example'}]}]},
+])
+def test_malformed_search_assessment_fields_stay_unknown(response):
+    from metergraphrelay.reliability import reliability_fields
+    assert reliability_fields(response=response)['refusal_signal'] is None

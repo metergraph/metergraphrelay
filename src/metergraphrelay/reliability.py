@@ -1,4 +1,5 @@
 """Extract content-free provider facts for receiver-owned classification."""
+import json
 from typing import Any
 
 from .capture_contract import search_item_kind
@@ -7,8 +8,15 @@ from .finish_reason import extract_finish_reasons, extract_stop_reason
 
 def _native_response(value: Any) -> Any:
     """Unwrap documented message/generation containers before text extraction."""
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (ValueError, TypeError, RecursionError):
+            return value
+        if isinstance(decoded, (dict, list)):
+            return _native_response(decoded)
     if isinstance(value, dict):
-        if any(key in value for key in ('choices', 'candidates', 'output', 'stop_reason')):
+        if any(key in value for key in ('choices', 'candidates', 'output', 'steps', 'stop_reason')):
             return value
         if 'generations' in value:
             return _native_response(value['generations'])
@@ -58,9 +66,13 @@ def reliability_fields(*, provider: str | None = None, response: Any = None,
                        finish_reason: str | None = None,
                        attributes: dict | None = None) -> dict:
     """Keep native signals before text conversion; do not infer provider outcomes."""
+    attributes = attributes or {}
+    if response is None:
+        response = next((attributes[key] for key in ('llm.output.value', 'output.value', 'gen_ai.output.messages')
+                         if attributes.get(key) is not None), None)
     source_reasons = extract_finish_reasons(response)
     response = _native_response(response)
-    attributes = attributes or {}
+    source_reasons = source_reasons or extract_finish_reasons(response)
     payload = _get(error, 'error', _get(error, 'body', error))
     payload = _get(payload, 'error', payload)
     code = http_status_code
@@ -87,7 +99,7 @@ def reliability_fields(*, provider: str | None = None, response: Any = None,
     feedback = _get(response, 'promptFeedback', _get(response, 'prompt_feedback'))
     reason(_get(feedback, 'blockReason', _get(feedback, 'block_reason')))
     signal = None
-    received = (any(isinstance(_get(response, key), (list, tuple)) for key in ('choices', 'candidates', 'output'))
+    received = (any(isinstance(_get(response, key), (list, tuple)) for key in ('choices', 'candidates', 'output', 'steps'))
                 or feedback is not None
                 or _get(response, 'stop_reason') is not None and isinstance(_get(response, 'content'), (list, tuple)))
     inspected = []
@@ -107,7 +119,8 @@ def reliability_fields(*, provider: str | None = None, response: Any = None,
         kind = _get(item, 'type')
         if kind == 'refusal' or any(_get(part, 'type') == 'refusal' for part in _items(parts)):
             signal = True
-        if search_item_kind(item, 'responses') == 'call' and _get(item, 'status') == 'completed':
+        search_kind = search_item_kind(item, 'responses')
+        if search_kind == 'result' or search_kind == 'call' and _get(item, 'status') == 'completed':
             continue
         inspected.append(_get(response, 'status') in {'completed', 'incomplete'} and (
             kind in {'function_call', 'reasoning'} or (
@@ -117,8 +130,24 @@ def reliability_fields(*, provider: str | None = None, response: Any = None,
     if _get(response, 'stop_reason') is not None and isinstance(content, (list, tuple)):
         if any(_get(part, 'type') == 'refusal' for part in content):
             signal = True
-        inspected.append(bool(content) and all(_get(part, 'type') in {
-            'text', 'tool_use', 'thinking', 'redacted_thinking', 'refusal'} for part in content))
+        answer = [part for part in content if search_item_kind(part, 'messages') is None]
+        inspected.append(_get(response, 'stop_reason') in ('end_turn', 'stop_sequence', 'max_tokens', 'tool_use', 'refusal')
+                         and any(_get(part, 'type') in ('text', 'tool_use', 'refusal') for part in answer)
+                         and all(_get(part, 'type') in (
+            'text', 'tool_use', 'thinking', 'redacted_thinking', 'refusal') for part in answer))
+    steps = _get(response, 'steps')
+    if isinstance(steps, (list, tuple)):
+        inspected.append(bool(steps) and _get(steps[-1], 'type') == 'model_output')
+        for step in steps:
+            if search_item_kind(step, 'interactions') is not None or _get(step, 'type') == 'thought':
+                continue
+            parts = _items(_get(step, 'content'))
+            # Input steps are history, not evidence about this response.
+            if _get(step, 'type') in ('user_input', 'system_input'):
+                continue
+            inspected.append(_get(response, 'status') == 'completed' and _get(step, 'type') == 'model_output'
+                             and bool(parts) and all(_get(part, 'type') == 'text'
+                             and isinstance(_get(part, 'text'), str) for part in parts))
     for candidate in _items(_get(response, 'candidates')):
         if not source_reasons:
             reason(_get(candidate, 'finishReason', _get(candidate, 'finish_reason')))
