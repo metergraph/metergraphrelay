@@ -106,6 +106,8 @@ def reliability_fields(*, provider: str | None = None, response: Any = None,
         kind = _get(item, 'type')
         if kind == 'refusal' or any(_get(part, 'type') == 'refusal' for part in _items(parts)):
             signal = True
+        if kind == 'web_search_call' and _get(item, 'status') == 'completed':
+            continue
         inspected.append(_get(response, 'status') in {'completed', 'incomplete'} and (
             kind in {'function_call', 'reasoning'} or (
                 kind == 'message' and bool(_items(parts)) and all(
@@ -123,6 +125,11 @@ def reliability_fields(*, provider: str | None = None, response: Any = None,
                          and bool(_items(_get(_get(candidate, 'content'), 'parts'))))
     if not reasons:
         reason(finish_reason)
+    message = _get(payload, 'message')
+    if (isinstance(provider, str) and provider.lower() == 'meta' and code == 403
+            and _get(payload, 'code') == 'user_blocked' and _get(payload, 'type') == 'permission_error'
+            and isinstance(message, str) and 'repeated policy violations' in message.lower()):
+        signal, received = True, True
     if signal is None and inspected and all(inspected):
         signal = False
     row = {
