@@ -12,7 +12,7 @@ from typing import Any, Callable
 from ..reliability import reliability_fields
 from .. import __version__
 from ..billing_evidence import reported_cost
-from ..capture_contract import capture_row, capture_text, capture_tool_calls
+from ..capture_contract import capture_row, capture_text, capture_tool_calls, search_item_kind
 from ..finish_reason import extract_stop_reason
 from .cache_shape import reports_input_without_cache
 
@@ -406,7 +406,7 @@ def _web_search_calls(response: dict) -> int | None:
     return sum(
         1
         for item in output
-        if isinstance(item, dict) and item.get("type") == "web_search_call"
+        if isinstance(item, dict) and search_item_kind(item, "responses") == "call"
     )
 
 

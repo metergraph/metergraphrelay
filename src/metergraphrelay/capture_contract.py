@@ -143,3 +143,25 @@ def capture_row(row: dict) -> dict:
         for key, value in row.items()
         if value is not None or key not in PRESENCE_CHECKED_NUMERIC_FIELDS
     }
+
+
+def search_item_kind(value, api):
+    """Recognize native response items, without inferring completion or billing."""
+    kind = value.get('type') if isinstance(value, dict) else getattr(value, 'type', None)
+    if api == 'responses':
+        if kind == 'web_search_call':
+            return 'call'
+        if kind == 'search_results':
+            return 'result'
+    elif api == 'messages':
+        name = value.get('name') if isinstance(value, dict) else getattr(value, 'name', None)
+        if kind == 'server_tool_use' and name == 'web_search':
+            return 'call'
+        if kind == 'web_search_tool_result':
+            return 'result'
+    elif api == 'interactions':
+        if kind == 'google_search_call':
+            return 'call'
+        if kind == 'google_search_result':
+            return 'result'
+    return None

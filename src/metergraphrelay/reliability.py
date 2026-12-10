@@ -1,6 +1,7 @@
 """Extract content-free provider facts for receiver-owned classification."""
 from typing import Any
 
+from .capture_contract import search_item_kind
 from .finish_reason import extract_finish_reasons, extract_stop_reason
 
 
@@ -106,7 +107,7 @@ def reliability_fields(*, provider: str | None = None, response: Any = None,
         kind = _get(item, 'type')
         if kind == 'refusal' or any(_get(part, 'type') == 'refusal' for part in _items(parts)):
             signal = True
-        if kind == 'web_search_call' and _get(item, 'status') == 'completed':
+        if search_item_kind(item, 'responses') == 'call' and _get(item, 'status') == 'completed':
             continue
         inspected.append(_get(response, 'status') in {'completed', 'incomplete'} and (
             kind in {'function_call', 'reasoning'} or (
