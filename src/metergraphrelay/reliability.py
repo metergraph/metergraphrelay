@@ -114,6 +114,8 @@ def reliability_fields(*, provider: str | None = None, response: Any = None,
             or isinstance(message, dict) and 'refusal' in message
             or not isinstance(message, dict) and hasattr(message, 'refusal')))
     output = _get(response, 'output')
+    if isinstance(output, (list, tuple)):
+        inspected.append(any(_get(item, 'type') in ('message', 'function_call', 'refusal') for item in output))
     for item in _items(output):
         parts = _get(item, 'content')
         kind = _get(item, 'type')

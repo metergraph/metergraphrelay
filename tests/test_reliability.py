@@ -263,3 +263,9 @@ def test_unwrapping_keeps_every_generation_finish_reason():
 def test_malformed_search_assessment_fields_stay_unknown(response):
     from metergraphrelay.reliability import reliability_fields
     assert reliability_fields(response=response)['refusal_signal'] is None
+
+
+def test_search_and_reasoning_without_an_answer_stay_unassessed():
+    from metergraphrelay.reliability import reliability_fields
+    response = {'status':'completed','output':[{'type':'search_results'}, {'type':'reasoning','summary':[]}]}
+    assert reliability_fields(response=response)['refusal_signal'] is None
