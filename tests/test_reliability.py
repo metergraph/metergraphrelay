@@ -86,3 +86,56 @@ def test_sparse_and_multi_choice_evidence_stays_conservative():
     assert reliability_fields(response={'choices': [{'message': {'content': 'ok'}}]})['refusal_signal'] is None
     assert reliability_fields(response=[{'role': 'assistant', 'content': 'ok', 'finish_reason': 'stop'}, {}])['refusal_signal'] is None
     assert reliability_fields(response={'finish_reasons': ['stop', 'content_filter']}, finish_reason='stop')['otel']['finish_reasons'] == ['stop', 'content_filter']
+
+
+@pytest.mark.parametrize('output,expected', [
+    ([{'type':'web_search_call','status':'completed'}, {'type':'message','content':[{'type':'output_text','text':'Example answer'}]}], False),
+    ([{'type':'web_search_call','status':'completed'}, {'type':'message','content':[{'type':'refusal','refusal':'Policy'}]}], True),
+    ([{'type':'web_search_call','status':'completed'}], None),
+    ([{'type':'unknown_item'}, {'type':'message','content':[{'type':'output_text','text':'Example answer'}]}], None),
+    ([{'type':'web_search_call','status':'in_progress'}, {'type':'message','content':[{'type':'output_text','text':'Example answer'}]}], None),
+])
+def test_search_bookkeeping_keeps_response_assessment(output, expected):
+    from metergraphrelay.reliability import reliability_fields
+    assert reliability_fields(response={'status':'completed','output':output})['refusal_signal'] is expected
+
+
+@pytest.mark.parametrize('provider,status,changes,expected', [
+    ('meta',403,{},True), ('Meta',403,{'message':'Repeated POLICY violations'},True), ('openai',403,{},None), ('meta',401,{},None),
+    ('meta',403,{'message':'Access denied'},None),
+    ('meta',403,{'code':'permission_denied'},None),
+    ('meta',403,{'type':'authentication_error'},None),
+])
+def test_portkey_policy_error_keeps_verified_evidence(provider,status,changes,expected):
+    error = {'code':'user_blocked','type':'permission_error',
+             'message':'Access restricted for repeated policy violations',**changes}
+    row = normalize_portkey_row({'id':'request-1','trace_id':'trace-1','created_at':'2026-11-01T00:00:00Z',
+        'ai_org':provider,'ai_model':'example-model','response_status_code':status,
+        'request':{},'response':{'error':error}})
+    assert row['refusal_signal'] is expected
+    if expected is True:
+        assert row['response_received'] is True
+    assert row['error_code'] == error['code']
+    assert row['request_id'] == 'request-1'
+
+
+def test_native_search_item_recognition_is_separate_from_execution_and_billing():
+    from metergraphrelay.capture_contract import search_item_kind
+    for api, item, expected in [
+        ('responses', {'type': 'web_search_call', 'status': 'completed'}, 'call'),
+        ('responses', {'type': 'web_search_call', 'status': 'in_progress'}, 'call'),
+        ('responses', {'type': 'search_results', 'results': []}, 'result'),
+        ('messages', {'type': 'server_tool_use', 'name': 'web_search'}, 'call'),
+        ('messages', {'type': 'web_search_tool_result', 'content': []}, 'result'),
+        ('interactions', {'type': 'google_search_call'}, 'call'),
+        ('interactions', {'type': 'google_search_result'}, 'result'),
+        ('messages', {'type': 'server_tool_use', 'name': 'code_execution'}, None),
+        ('messages', {'type': 'tool_use', 'name': 'web_search'}, None),
+        ('responses', {'type': 'google_search_call'}, None),
+        ('interactions', {'type': 'web_search_call'}, None),
+        ('responses', {'type': 'web_search'}, None),
+        ('responses', {'tools': [{'type': 'web_search'}]}, None),
+        ('responses', {'type': 'unknown_item'}, None),
+        ('responses', None, None),
+    ]:
+        assert search_item_kind(item, api) == expected
